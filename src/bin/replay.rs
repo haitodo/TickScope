@@ -4,7 +4,6 @@
 //! Multi-broker FX historical tick replay comparison and visualization,
 //! synchronized with `TickReplay` (<ws://127.0.0.1:49210>) and Drenhis Hive Parquet tick archives.
 
-use eframe::egui;
 use std::env;
 use std::path::{Path, PathBuf};
 use tick_scope::cli::CliArgs;
@@ -166,28 +165,8 @@ fn main() -> eframe::Result<()> {
         .with_trade_store(coordinator.trade_store.clone())
         .with_is_replay(true);
 
-    let title = format!(
-        "TickScope [REPLAY] - Multi-Broker FX Historical Replay Scope ({})",
-        cli.symbol.as_deref().unwrap_or("USDJPY")
-    );
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title(title)
-        .with_inner_size(ui_state.window.inner_size)
-        .with_min_inner_size([800.0, 500.0])
-        .with_maximized(ui_state.window.maximized);
-
-    if let Some(icon) = tick_scope::ui::load_app_icon() {
-        viewport = viewport.with_icon(icon);
-    }
-    if let Some(pos) = tick_scope::ui::dpi::startup_logical_position(&ui_state.window) {
-        viewport = viewport.with_position(egui::pos2(pos[0], pos[1]));
-    }
-    if ui_state.always_on_top {
-        viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnTop);
-    }
-
     let native_options = eframe::NativeOptions {
-        viewport,
+        viewport: tick_scope::ui::dashboard_viewport(&ui_state, true),
         ..Default::default()
     };
 

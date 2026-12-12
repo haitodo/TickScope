@@ -879,24 +879,21 @@ impl TickEngine {
                             disposition: disp,
                         };
 
-                        // Feed CandleBook if valid
+                        // Both charts store UTC. Until the broker offset is known,
+                        // use the receive timestamp for tick candles.
                         if quote.is_valid {
+                            let received = rf.rx_unix_ns.map(|ns| ns / 1_000_000);
+                            let mut time_ms = received.unwrap_or_default();
                             if let Ok(norm) = normalize_tick(&obs, utc_offset, utc_verified, 1) {
-                                let rx_utc_now =
-                                    UtcMs(rf.rx_unix_ns.map_or(norm.utc_ms.0, |ns| ns / 1_000_000));
+                                let rx_utc_now = UtcMs(received.unwrap_or(norm.utc_ms.0));
                                 self.candle_book.on_tick(&norm, PriceMode::Bid, rx_utc_now);
                                 self.mid_candle_book
                                     .on_tick(&norm, PriceMode::Mid, rx_utc_now);
+                                if tick.broker_time_msc > 0 {
+                                    time_ms = norm.utc_ms.0;
+                                }
                             }
-                        }
-
-                        // Feed TickCandleTracker if valid
-                        if quote.is_valid {
-                            let time_sec = if tick.broker_time_msc > 0 {
-                                tick.broker_time_msc / 1000
-                            } else {
-                                rf.rx_unix_ns.map_or(0, |ns| ns / 1_000_000_000)
-                            };
+                            let time_sec = time_ms.div_euclid(1000);
                             if let Some(tct) = self.tick_candle_trackers.get_mut(&broker_id) {
                                 tct.on_tick(quote.mid, time_sec);
                             }

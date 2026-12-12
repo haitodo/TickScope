@@ -1,21 +1,438 @@
+use super::controls::{primary_button, Icon};
 use super::DashboardApp;
 use crate::core::models::UiSnapshot;
-use crate::ui::chart::ChartXAxisMode;
+use crate::ui::chart::broker_color_for_name;
 use crate::ui::dpi::{format_monitor_label, list_monitors};
-use crate::ui::settings::{
-    CandleFollowCriteria, CandlePriceMode, CandlePriceScaleMode, ChartTimeZone, Mt5DisplayMonitor,
-    VALID_CANDLE_BAR_WIDTHS, VALID_CANDLE_FIXED_PIPS,
-};
-use crate::ui::shared::format_pips;
-use eframe::egui;
-use egui::RichText;
+use crate::ui::settings::{ChartTimeZone, Mt5DisplayMonitor, UiState};
+use crate::ui::style;
+use egui::{vec2, Align, Color32, FontId, Frame, Layout, Margin, Rect, RichText, Stroke, Ui};
+
+pub(super) struct Draft {
+    state: UiState,
+    debug: bool,
+    search: String,
+}
+
+impl Draft {
+    fn apply(self, app: &mut DashboardApp, snapshot: &UiSnapshot) {
+        // Reveal new selections first so replacing both members of a pair never trips the minimum.
+        for show in [true, false] {
+            for broker in &snapshot.broker_overviews {
+                let id = broker.broker_id;
+                if self.state.is_broker_visible(id) == show && app.is_broker_visible(id) != show {
+                    app.set_broker_visible(id, show, &snapshot.broker_overviews);
+                }
+            }
+        }
+        app.show_debug_overlay = self.debug;
+        app.always_on_top = self.state.always_on_top;
+        app.chart_timezone = self.state.chart_timezone;
+        app.mt5_auto_launch = self.state.mt5_auto_launch;
+        app.mt5_auto_close = self.state.mt5_auto_close;
+        app.mt5_minimized = self.state.mt5_minimized;
+        app.mt5_non_minimized_broker = self.state.mt5_non_minimized_broker;
+        if app.mt5_display_monitor != self.state.mt5_display_monitor {
+            app.mt5_display_monitor = self.state.mt5_display_monitor;
+            if let Some(id) = app.mt5_non_minimized_broker {
+                app.terminal_manager
+                    .apply_maximized_monitor_if_running(id, &app.mt5_display_monitor);
+            }
+        }
+        app.save_state();
+    }
+}
 
 pub fn render_quick_settings(app: &mut DashboardApp, ctx: &egui::Context, snapshot: &UiSnapshot) {
     if !app.show_quick_settings {
+        app.settings_draft = None;
         app.last_monitor_refresh = None;
         return;
     }
 
+    let mut draft = app.settings_draft.take().unwrap_or_else(|| Draft {
+        state: app.current_ui_state(),
+        debug: app.show_debug_overlay,
+        search: String::new(),
+    });
+    let screen = ctx.content_rect();
+    let columns = if app.is_replay { 2 } else { 3 };
+    let wide = screen.width() >= (columns as f32 * 318.0 + 60.0);
+    let width = (screen.width() - 36.0).min(if wide { columns as f32 * 384.0 } else { 570.0 });
+    let scroll_height = (screen.height() - 202.0).max(135.0);
+    let mut save = false;
+    let mut close =
+        !egui::Popup::is_any_open(ctx) && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let modal = egui::Modal::new(egui::Id::unique(Some("設定")))
+        .frame(
+            Frame::new()
+                .fill(style::SURFACE)
+                .corner_radius(12)
+                .stroke(Stroke::new(1.0, style::BORDER)),
+        )
+        .backdrop_color(Color32::from_rgba_unmultiplied(12, 14, 19, 210))
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.style_mut()
+                .text_styles
+                .insert(egui::TextStyle::Body, FontId::proportional(12.0));
+            ui.style_mut()
+                .text_styles
+                .insert(egui::TextStyle::Monospace, FontId::monospace(11.0));
+            Frame::new()
+                .fill(style::LOW)
+                .inner_margin(Margin::symmetric(14, 8))
+                .corner_radius(egui::CornerRadius {
+                    nw: 12,
+                    ne: 12,
+                    ..Default::default()
+                })
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        glyph(ui, Icon::Tune);
+                        ui.label(RichText::new("設定").size(18.0).strong());
+                        if width >= 550.0 {
+                            ui.colored_label(style::OUTLINE, "すべての設定を一覧で管理");
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let response = ui.add_sized([28.0, 28.0], egui::Button::new(""));
+                            Icon::Close.paint(ui.painter(), response.rect.center(), style::MUTED);
+                            close |= response.on_hover_text("閉じる  [Esc]").clicked();
+                            let search_width = (ui.available_width() - 40.0).min(208.0);
+                            Frame::new()
+                                .fill(style::HIGH)
+                                .stroke(Stroke::new(1.0, style::BORDER))
+                                .corner_radius(8)
+                                .inner_margin(Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut draft.search)
+                                            .hint_text("設定項目を検索...")
+                                            .align(egui::Align2::LEFT_CENTER)
+                                            .frame(Frame::NONE)
+                                            .desired_width(search_width),
+                                    );
+                                    glyph(ui, Icon::Search);
+                                });
+                        });
+                    });
+                });
+
+            let query = draft.search.trim().to_lowercase();
+            let mut matches = 0;
+            Frame::new().inner_margin(12).show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+                ui.spacing_mut().interact_size.y = 23.0;
+                ui.spacing_mut().button_padding = vec2(7.0, 3.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("settings_body")
+                    .max_height(scroll_height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        let mut filter = Filter {
+                            query: &query,
+                            count: &mut matches,
+                        };
+                        let mut section = |index, ui: &mut Ui| match index {
+                            0 => card(ui, Icon::Eye, "画面表示", wide, |ui| {
+                                display_settings(app, ui, snapshot, &mut draft, &mut filter)
+                            }),
+                            1 if !app.is_replay => card(ui, Icon::Hub, "MT5", wide, |ui| {
+                                terminal_settings(app, ui, snapshot, &mut draft.state, &mut filter)
+                            }),
+                            _ => card(ui, Icon::Keyboard, "ショートカット", wide, |ui| {
+                                shortcuts(ui, app.trade_store.is_some(), &mut filter)
+                            }),
+                        };
+                        if wide {
+                            ui.columns(columns, |cols| {
+                                for (index, col) in cols.iter_mut().enumerate() {
+                                    section(index, col);
+                                }
+                            });
+                        } else {
+                            for index in 0..columns {
+                                section(index, ui);
+                            }
+                        }
+                    });
+            });
+            Frame::new()
+                .fill(style::LOW)
+                .inner_margin(Margin::symmetric(16, 8))
+                .corner_radius(egui::CornerRadius {
+                    sw: 12,
+                    se: 12,
+                    ..Default::default()
+                })
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if !query.is_empty() {
+                            ui.colored_label(style::MUTED, format!("{matches} 件が一致"));
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            save = ui
+                                .add_sized([94.0, 28.0], primary_button("設定を保存", true))
+                                .clicked();
+                            close |= ui
+                                .add_sized([86.0, 28.0], primary_button("キャンセル", false))
+                                .clicked();
+                        });
+                    });
+                });
+        });
+
+    if save {
+        draft.apply(app, snapshot);
+        app.show_quick_settings = false;
+    } else if close || modal.should_close() {
+        app.show_quick_settings = false;
+    } else {
+        app.settings_draft = Some(draft);
+    }
+}
+
+fn glyph(ui: &mut Ui, icon: Icon) {
+    let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
+    icon.paint(ui.painter(), rect.center(), style::MUTED);
+}
+
+struct Filter<'a> {
+    query: &'a str,
+    count: &'a mut usize,
+}
+
+impl Filter<'_> {
+    fn item(&mut self, ui: &mut Ui, keywords: &str, add: impl FnOnce(&mut Ui)) {
+        let hit = self.query.is_empty() || keywords.to_lowercase().contains(self.query);
+        if hit {
+            *self.count += 1;
+        }
+        ui.scope(|ui| {
+            if !hit {
+                ui.multiply_opacity(0.25);
+            }
+            add(ui);
+        });
+    }
+}
+
+fn card(ui: &mut Ui, icon: Icon, title: &str, wide: bool, content: impl FnOnce(&mut Ui)) {
+    let inner = ui.available_width() - 26.0;
+    Frame::new()
+        .fill(style::LOW)
+        .corner_radius(8)
+        .inner_margin(12)
+        .stroke(Stroke::new(1.0, style::DIVIDER))
+        .show(ui, |ui| {
+            ui.set_width(inner);
+            if wide {
+                ui.set_min_height(358.0);
+            }
+            ui.spacing_mut().item_spacing = vec2(7.0, 6.0);
+            ui.horizontal(|ui| {
+                glyph(ui, icon);
+                ui.label(RichText::new(title).size(16.0).strong());
+            });
+            ui.separator();
+            content(ui);
+        });
+}
+
+fn check_row(ui: &mut Ui, label: &str, value: &mut bool) -> egui::Response {
+    let (rect, mut response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 28.0), egui::Sense::click());
+    if response.clicked() {
+        *value = !*value;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *value, label)
+    });
+    ui.painter().rect_filled(
+        rect,
+        6.0,
+        if response.hovered() {
+            style::HIGH
+        } else {
+            style::SURFACE
+        },
+    );
+    ui.painter().text(
+        rect.left_center() + vec2(8.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.0),
+        style::TEXT,
+    );
+    check_mark(ui, rect.right_center() - vec2(16.0, 0.0), *value);
+    response
+}
+
+fn check_mark(ui: &Ui, center: egui::Pos2, checked: bool) {
+    let rect = Rect::from_center_size(center, vec2(14.0, 14.0));
+    let color = if checked {
+        style::TEXT
+    } else {
+        style::BACKGROUND
+    };
+    ui.painter().rect(
+        rect,
+        3.0,
+        color,
+        Stroke::new(1.0, style::BORDER),
+        egui::StrokeKind::Inside,
+    );
+    if checked {
+        ui.painter().line(
+            vec![
+                center + vec2(-3.5, 0.0),
+                center + vec2(-1.0, 2.5),
+                center + vec2(3.5, -2.5),
+            ],
+            Stroke::new(1.6, style::CANVAS),
+        );
+    }
+}
+
+fn display_settings(
+    app: &mut DashboardApp,
+    ui: &mut Ui,
+    snapshot: &UiSnapshot,
+    draft: &mut Draft,
+    filter: &mut Filter<'_>,
+) {
+    let state = &mut draft.state;
+    let brokers = &snapshot.broker_overviews;
+    let names = brokers
+        .iter()
+        .map(|b| b.name.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    filter.item(
+        ui,
+        &format!("画面表示 表示するブローカー {names}"),
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.label("表示するブローカー");
+                if !state.hidden_brokers.is_empty() && ui.small_button("すべて表示").clicked()
+                {
+                    state.show_all_brokers();
+                }
+            });
+            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+            let can_hide = brokers
+                .iter()
+                .filter(|b| state.is_broker_visible(b.broker_id))
+                .count()
+                > 2;
+            for (row, group) in brokers.chunks(2).enumerate() {
+                ui.horizontal(|ui| {
+                    let width = (ui.available_width() - 4.0 * (group.len() - 1) as f32)
+                        / group.len() as f32;
+                    for (index, b) in group.iter().enumerate() {
+                        let checked = state.is_broker_visible(b.broker_id);
+                        let (rect, response) =
+                            ui.allocate_exact_size(vec2(width, 26.0), egui::Sense::click());
+                        response.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::CheckBox,
+                                can_hide || !checked,
+                                checked,
+                                &b.name,
+                            )
+                        });
+                        if response.clicked() && (can_hide || !checked) {
+                            state.set_broker_visible(b.broker_id, !checked);
+                        }
+                        let fill = if response.hovered() {
+                            style::HOVER
+                        } else {
+                            style::HIGH
+                        };
+                        ui.painter().rect(
+                            rect,
+                            6.0,
+                            fill,
+                            Stroke::new(1.0, style::BORDER),
+                            egui::StrokeKind::Inside,
+                        );
+                        check_mark(ui, rect.left_center() + vec2(15.0, 0.0), checked);
+                        let color =
+                            broker_color_for_name(&app.theme, Some(&b.name), row * 2 + index);
+                        ui.painter().circle_filled(
+                            rect.left_center() + vec2(33.0, 0.0),
+                            4.0,
+                            color,
+                        );
+                        ui.painter_at(rect.shrink(3.0)).text(
+                            rect.left_center() + vec2(44.0, 0.0),
+                            egui::Align2::LEFT_CENTER,
+                            &b.name,
+                            FontId::proportional(12.0),
+                            style::TEXT,
+                        );
+                        response.on_hover_text(if checked && !can_hide {
+                            "最低2社を表示します"
+                        } else {
+                            &b.name
+                        });
+                    }
+                });
+            }
+            ui.colored_label(style::OUTLINE, "並び順と強調する業者は一覧で変更できます。");
+        },
+    );
+    if app.is_replay {
+        filter.item(ui, "時刻 日本時間 MT5 サーバー時間 JST", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("時刻");
+                ui.selectable_value(&mut state.chart_timezone, ChartTimeZone::Jst, "日本時間");
+                ui.selectable_value(
+                    &mut state.chart_timezone,
+                    ChartTimeZone::Server,
+                    "MT5 サーバー時間",
+                );
+            });
+        });
+    }
+    ui.separator();
+    ui.label("ウィンドウ");
+    filter.item(ui, "ウィンドウ 常に最前面に表示", |ui| {
+        check_row(ui, "常に最前面に表示", &mut state.always_on_top);
+    });
+    filter.item(ui, "ウィンドウ 診断情報を表示 debug", |ui| {
+        check_row(ui, "診断情報を表示", &mut draft.debug);
+    });
+    let [w, h] = app.window_geometry.inner_size;
+    let size = format!("{w:.0} × {h:.0}");
+    filter.item(
+        ui,
+        &format!("ウィンドウ 画面サイズをリセット {size}"),
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(size).monospace().color(style::OUTLINE));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .button("画面サイズをリセット")
+                        .on_hover_text("標準サイズ（1100 × 750）にすぐに戻します  [Ctrl + 0]")
+                        .clicked()
+                    {
+                        app.reset_window_size(ui.ctx());
+                    }
+                });
+            });
+        },
+    );
+}
+
+fn terminal_settings(
+    app: &mut DashboardApp,
+    ui: &mut Ui,
+    #[cfg_attr(not(windows), allow(unused_variables))] snapshot: &UiSnapshot,
+    state: &mut UiState,
+    filter: &mut Filter<'_>,
+) {
     if app
         .last_monitor_refresh
         .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(2))
@@ -23,484 +440,234 @@ pub fn render_quick_settings(app: &mut DashboardApp, ctx: &egui::Context, snapsh
         app.cached_monitors = list_monitors();
         app.last_monitor_refresh = Some(std::time::Instant::now());
     }
+    for (title, value) in [
+        (
+            "TickScope起動時に選択したMT5を起動",
+            &mut state.mt5_auto_launch,
+        ),
+        (
+            "TickScope終了時に起動中のMT5も終了",
+            &mut state.mt5_auto_close,
+        ),
+        ("最小化して起動", &mut state.mt5_minimized),
+    ] {
+        filter.item(ui, &format!("MT5 {title}"), |ui| {
+            check_row(ui, title, value);
+        });
+    }
 
-    let screen_rect = ctx.content_rect();
-    let top_offset = 32.0;
-    let bottom_margin = 8.0;
-    let side_margin = 8.0;
-
-    // Dynamically constrain dialog within visible viewport so it never cuts off or overflows.
-    // egui::Window decoration (title bar ~28px, frame margins ~24px, inner margins/spacing)
-    // adds ~84px around the inner content.
-    let frame_decorations = 84.0;
-    let max_total_window_height = (screen_rect.height() - top_offset - bottom_margin).max(160.0);
-    let max_window_content_height = (max_total_window_height - frame_decorations).max(80.0);
-    let max_dialog_width = (screen_rect.width() - side_margin * 2.0).max(260.0);
-    let default_width = 330.0_f32.min(max_dialog_width);
-
-    let mut is_open = true;
-    egui::Window::new("⚙ Quick Settings")
-        .collapsible(false)
-        .resizable(true)
-        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-side_margin, top_offset))
-        .default_width(default_width)
-        .min_width(260.0_f32.min(max_dialog_width))
-        .max_width(max_dialog_width)
-        .max_height(max_window_content_height)
-        .constrain(true)
-        .open(&mut is_open)
-        .show(ctx, |ui| {
-            // Quick Reset Banner: if viewport is small or window is maximized, provide instant 1-click reset at top
-            let is_compact_screen = screen_rect.height() < 680.0 || screen_rect.width() < 950.0;
-            let mut banner_height = 0.0;
-            if is_compact_screen || app.window_geometry.maximized {
-                let banner_start = ui.cursor().top();
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "画面: {:.0}×{:.0}{}",
-                            app.window_geometry.inner_size[0],
-                            app.window_geometry.inner_size[1],
-                            if app.window_geometry.maximized { " (最大化)" } else { "" }
-                        ))
-                        .small()
-                        .color(crate::ui::style::TEXT_LABEL),
-                    );
-                    let reset_btn = ui.small_button("⟲ リセット (1100×750)");
-                    if reset_btn
-                        .on_hover_text("ウィンドウサイズを規定値（1100×750）に戻します [Key: Ctrl+0]")
+    #[cfg(windows)]
+    if app
+        .broker_configs
+        .iter()
+        .any(|b| b.name.eq_ignore_ascii_case("OANDA"))
+    {
+        let login = &mut app.oanda_auto_login;
+        let registered = login.as_ref().is_some_and(|l| l.is_registered());
+        let status = login.as_ref().map_or("自動ログインは無効です", |l| {
+            l.status_text(snapshot)
+        });
+        ui.separator();
+        filter.item(
+            ui,
+            &format!("OANDA MT5 自動ログイン キーを登録 解除 {status}"),
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("OANDA MT5 自動ログイン");
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if ui
+                        .add_enabled(login.is_some(), egui::Button::new("キーを登録…").small())
+                        .on_hover_text("Windowsの資格情報に直接登録します")
                         .clicked()
                     {
-                        app.reset_window_size(ctx);
+                        if let Some(login) = login {
+                            login.register();
+                        }
                     }
-                });
-                ui.separator();
-                banner_height = (ui.cursor().top() - banner_start).max(0.0);
-            }
-
-            // Scrollable body so no settings get cut off on small windows or high DPI
-            let scroll_max_h = (max_window_content_height - banner_height).max(60.0);
-
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, true])
-                .max_height(scroll_max_h)
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 6.0;
-
-                    // 1. Candlestick Settings
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Candlestick Display")
-                                .strong()
-                                .color(crate::ui::style::SECTION_TITLE),
-                        );
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("Timeframe:");
-                for &(ms, label) in &[
-                    (10000, "S10 (10秒)"),
-                    (5000, "S5 (5秒)"),
-                    (1000, "S1 (1秒)"),
-                    (60000, "M1 (1分)"),
-                ] {
-                    if ui.selectable_label(app.selected_timeframe_ms == ms, label).clicked() {
-                        app.selected_timeframe_ms = ms;
-                    }
-                }
-            });
-
-
-            ui.horizontal(|ui| {
-                ui.label("Price:");
-                if ui
-                    .selectable_label(
-                        app.candle_price_mode == CandlePriceMode::Bid,
-                        "Bid",
-                    )
-                    .clicked()
-                {
-                    app.set_candle_price_mode(CandlePriceMode::Bid);
-                }
-                if ui
-                    .selectable_label(
-                        app.candle_price_mode == CandlePriceMode::Mid,
-                        "Mid",
-                    )
-                    .clicked()
-                {
-                    app.set_candle_price_mode(CandlePriceMode::Mid);
-                }
-                if app.candle_price_mode == CandlePriceMode::Mid {
-                    ui.label(
-                        RichText::new("Reference price; not directly executable")
-                            .small()
-                            .color(crate::ui::style::TEXT_HINT),
-                    );
-                }
-            });
-
-            ui.horizontal(|ui| {
-                ui.label("Bar Width:");
-                for &w in &VALID_CANDLE_BAR_WIDTHS {
-                    let is_sel = (app.candle_bar_width - w).abs() < 1e-4;
-                    let label = format!("{w:.0}px");
-                    if ui.selectable_label(is_sel, label).clicked() {
-                        app.set_candle_bar_width(w);
-                    }
-                }
-            });
-
-            ui.horizontal(|ui| {
-                ui.label("Price Line:");
-                let is_on = app.candle_show_current_price;
-                if ui
-                    .selectable_label(is_on, if is_on { "表示 (ON)" } else { "非表示 (OFF)" })
-                    .on_hover_text("現在値水平ラインとY軸価格バッジの表示/非表示")
-                    .clicked()
-                {
-                    app.set_candle_show_current_price(!is_on);
-                }
-            });
-
-            ui.horizontal(|ui| {
-                ui.label("Price Line Broker:");
-                let current_id = app
-                    .candle_price_line_broker
-                    .unwrap_or(app.selected_broker_a);
-                for b in &snapshot.broker_overviews {
-                    let is_sel = b.broker_id == current_id;
-                    if ui.selectable_label(is_sel, &b.name).clicked() {
-                        app.set_candle_price_line_broker(Some(b.broker_id));
-                    }
-                }
-            });
-
-            ui.horizontal(|ui| {
-                ui.label("Price Scale:");
-                let is_auto = app.candle_price_scale == CandlePriceScaleMode::Auto;
-                if ui.selectable_label(is_auto, "Auto").clicked() {
-                    app.set_candle_price_scale(CandlePriceScaleMode::Auto);
-                }
-                for &pips in &VALID_CANDLE_FIXED_PIPS {
-                    let is_sel =
-                        app.candle_price_scale == CandlePriceScaleMode::Fixed(pips);
-                    let label = format_pips(pips, "p");
-                    if ui.selectable_label(is_sel, label).clicked() {
-                        app.set_candle_price_scale(CandlePriceScaleMode::Fixed(pips));
-                    }
-                }
-            });
-
-            if let CandlePriceScaleMode::Fixed(_) = app.candle_price_scale {
-                ui.horizontal(|ui| {
-                    ui.label("Follow Mode:");
-                    let is_med =
-                        app.candle_follow_criteria == CandleFollowCriteria::Median;
-                    if ui.selectable_label(is_med, "Median (中央値)").clicked() {
-                        app.set_candle_follow_criteria(CandleFollowCriteria::Median);
-                    }
-                    let is_edge =
-                        app.candle_follow_criteria == CandleFollowCriteria::MarginEdge;
-                    if ui.selectable_label(is_edge, "Margin Edge (余白端)").clicked() {
-                        app.set_candle_follow_criteria(
-                            CandleFollowCriteria::MarginEdge,
-                        );
-                    }
-                });
-            }
-
-            ui.separator();
-
-            // 2. Visible Brokers
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Visible Brokers (表示業者)")
-                        .strong()
-                        .color(crate::ui::style::SECTION_TITLE),
-                );
-                if !app.hidden_brokers.is_empty()
-                    && ui
-                        .small_button("Show All")
-                        .on_hover_text("Show all hidden brokers")
+                    if ui
+                        .add_enabled(registered, egui::Button::new("解除").small())
+                        .on_hover_text("登録済みのキーをすぐに削除します")
                         .clicked()
-                {
-                    app.show_all_brokers();
-                }
-            });
-
-            ui.horizontal_wrapped(|ui| {
-                for b in &snapshot.broker_overviews {
-                    let mut vis = app.is_broker_visible(b.broker_id);
-                    if ui.checkbox(&mut vis, &b.name).clicked() {
-                        app.set_broker_visible(b.broker_id, vis, &snapshot.broker_overviews);
-                    }
-                }
-            });
-
-            ui.separator();
-
-            // 3. Chart Axes & Timeline
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Chart Axes & Timeline")
-                        .strong()
-                        .color(crate::ui::style::SECTION_TITLE),
-                );
-            });
-
-            ui.horizontal(|ui| {
-                ui.label("Top X-Axis:");
-                let is_time = app.top_x_axis_mode == ChartXAxisMode::ReceiveTime;
-                if ui.selectable_label(is_time, "Receive Time").clicked() {
-                    app.set_top_x_axis_mode(ChartXAxisMode::ReceiveTime);
-                }
-                let is_ticks = app.top_x_axis_mode == ChartXAxisMode::TickCount;
-                if ui.selectable_label(is_ticks, "Tick Count").clicked() {
-                    app.set_top_x_axis_mode(ChartXAxisMode::TickCount);
-                }
-            });
-
-            ui.horizontal(|ui| {
-                ui.label("Bottom X-Axis:");
-                let is_time = app.bottom_x_axis_mode == ChartXAxisMode::ReceiveTime;
-                if ui.selectable_label(is_time, "Receive Time").clicked() {
-                    app.set_bottom_x_axis_mode(ChartXAxisMode::ReceiveTime);
-                }
-                let is_ticks = app.bottom_x_axis_mode == ChartXAxisMode::TickCount;
-                if ui.selectable_label(is_ticks, "Tick Count").clicked() {
-                    app.set_bottom_x_axis_mode(ChartXAxisMode::TickCount);
-                }
-            });
-
-            ui.horizontal(|ui| {
-                ui.label("Timezone (時間軸):");
-                if app.is_replay {
-                    let is_jst = app.chart_timezone == ChartTimeZone::Jst;
-                    if ui.selectable_label(is_jst, "JST (日本時間)").clicked() {
-                        app.chart_timezone = ChartTimeZone::Jst;
-                        app.state_dirty = true;
-                    }
-                    let is_server = app.chart_timezone == ChartTimeZone::Server;
-                    if ui.selectable_label(is_server, "SERVER (MT5時間)").clicked() {
-                        app.chart_timezone = ChartTimeZone::Server;
-                        app.state_dirty = true;
-                    }
-                } else {
-                    ui.label(
-                        RichText::new("JST (日本時間固定)")
-                            .color(crate::ui::style::TEXT_HINT),
-                    );
-                }
-            });
-
-            ui.separator();
-
-            // 4. MT5 Process Management
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("MT5 Process Lifecycle")
-                        .strong()
-                        .color(crate::ui::style::SECTION_TITLE),
-                );
-            });
-
-            ui.checkbox(&mut app.mt5_auto_launch, "Auto-launch target MT5s on start");
-            ui.checkbox(
-                &mut app.mt5_auto_close,
-                "TickScope終了時に起動中MT5も自動終了",
-            )
-            .on_hover_text(
-                "ウィンドウの×ボタンでTickScopeを終了する際、\n監視対象の起動中MT5端末を安全に正常終了（WM_CLOSE）します。",
-            );
-            ui.checkbox(&mut app.mt5_minimized, "Launch Minimized (最小化起動)");
-
-            #[cfg(windows)]
-            if let Some(auto_login) = &mut app.oanda_auto_login {
-                ui.horizontal(|ui| {
-                    ui.label("OANDA MT5 自動ログイン");
-                    if ui.small_button("キーを登録…").clicked() {
-                        auto_login.register();
-                    }
-                    if auto_login.is_registered() && ui.small_button("解除").clicked() {
-                        auto_login.remove();
+                    {
+                        if let Some(login) = login {
+                            login.remove();
+                        }
                     }
                 });
-                ui.label(auto_login.status_text(snapshot));
-            }
-
+                Frame::new()
+                    .fill(style::SURFACE)
+                    .corner_radius(6)
+                    .inner_margin(Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.colored_label(
+                                if registered {
+                                    style::LIVE
+                                } else {
+                                    style::OUTLINE
+                                },
+                                "●",
+                            );
+                            ui.colored_label(style::MUTED, status);
+                        });
+                    });
+            },
+        );
+    }
+    ui.separator();
+    let broker_text = state.mt5_non_minimized_broker.map_or_else(
+        || "指定なし".to_owned(),
+        |id| {
+            app.broker_configs.iter().find(|b| b.id == id).map_or_else(
+                || format!("ID: {id}"),
+                |b| format!("{} (ID: {})", b.name, b.id),
+            )
+        },
+    );
+    filter.item(
+        ui,
+        &format!("MT5 最大化する業者 {broker_text}"),
+        |ui| {
             ui.horizontal(|ui| {
-                ui.label("通常表示する業者 (最大表示):")
-                    .on_hover_text("選択した業者のMT5は常に最大表示（最大化）で起動します。");
-                let current_selected = app.mt5_non_minimized_broker;
-                let selected_text = match current_selected {
-                    Some(id) => app
-                        .broker_configs
-                        .iter()
-                        .find(|b| b.id == id).map_or_else(|| format!("ID: {id}"), |b| format!("{} (ID: {})", b.name, b.id)),
-                    None => "なし (すべて最小化)".to_string(),
-                };
+                ui.add_sized([88.0, 26.0], egui::Label::new("最大化する業者"));
                 egui::ComboBox::from_id_salt("mt5_normal_broker_combo")
-                    .selected_text(selected_text)
+                    .width(ui.available_width())
+                    .truncate()
+                    .selected_text(broker_text)
                     .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_value(
-                                &mut app.mt5_non_minimized_broker,
-                                None,
-                                "なし (すべて最小化)",
-                            )
-                            .clicked()
-                        {
-                            app.state_dirty = true;
-                        }
+                        ui.selectable_value(&mut state.mt5_non_minimized_broker, None, "指定なし");
                         for b in &app.broker_configs {
-                            let label = format!("{} (ID: {})", b.name, b.id);
-                            if ui
-                                .selectable_value(
-                                    &mut app.mt5_non_minimized_broker,
-                                    Some(b.id),
-                                    label,
-                                )
-                                .clicked()
-                            {
-                                app.state_dirty = true;
-                            }
+                            ui.selectable_value(
+                                &mut state.mt5_non_minimized_broker,
+                                Some(b.id),
+                                format!("{} (ID: {})", b.name, b.id),
+                            );
                         }
                     });
             });
-
+        },
+    );
+    let monitors = &app.cached_monitors;
+    let selected_monitor = match &state.mt5_display_monitor {
+        Mt5DisplayMonitor::Primary => "メインディスプレイ (固定)".to_string(),
+        Mt5DisplayMonitor::Auto => "自動 (MT5の前回位置)".to_string(),
+        Mt5DisplayMonitor::Device(dev) => monitors
+            .iter()
+            .enumerate()
+            .find(|(_, m)| m.device_name == *dev)
+            .map_or_else(
+                || format!("指定モニター ({dev} / 未接続時はメイン)"),
+                |(idx, m)| format_monitor_label(idx, m, monitors),
+            ),
+    };
+    filter.item(
+        ui,
+        &format!("MT5 表示先 モニター {selected_monitor}"),
+        |ui| {
             ui.horizontal(|ui| {
-                ui.label("MT5表示モニター:")
-                    .on_hover_text("通常表示（最大表示）に指定したMT5を開くモニターを選択します。");
-                let monitors = &app.cached_monitors;
-                let selected_monitor_text = match &app.mt5_display_monitor {
-                    Mt5DisplayMonitor::Primary => "メインディスプレイ (固定)".to_string(),
-                    Mt5DisplayMonitor::Auto => "自動 (MT5の前回位置)".to_string(),
-                    Mt5DisplayMonitor::Device(dev) => monitors
-                        .iter()
-                        .enumerate()
-                        .find(|(_, m)| m.device_name == *dev)
-                        .map_or_else(
-                            || format!("指定モニター ({dev} / 未接続時はメイン)"),
-                            |(idx, m)| format_monitor_label(idx, m, monitors),
-                        ),
-                };
-                let mut monitor_changed = false;
+                ui.add_sized([88.0, 26.0], egui::Label::new("表示先"));
                 egui::ComboBox::from_id_salt("mt5_display_monitor_combo")
-                    .selected_text(selected_monitor_text)
+                    .width(ui.available_width())
+                    .truncate()
+                    .selected_text(&selected_monitor)
                     .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_value(
-                                &mut app.mt5_display_monitor,
-                                Mt5DisplayMonitor::Primary,
-                                "メインディスプレイ (固定)",
-                            )
-                            .clicked()
-                        {
-                            monitor_changed = true;
+                        ui.selectable_value(
+                            &mut state.mt5_display_monitor,
+                            Mt5DisplayMonitor::Primary,
+                            "メインディスプレイ (固定)",
+                        );
+                        for (index, m) in monitors.iter().enumerate() {
+                            ui.selectable_value(
+                                &mut state.mt5_display_monitor,
+                                Mt5DisplayMonitor::Device(m.device_name.clone()),
+                                format_monitor_label(index, m, monitors),
+                            );
                         }
-                        for (idx, m) in monitors.iter().enumerate() {
-                            let label = format_monitor_label(idx, m, monitors);
-                            if ui
-                                .selectable_value(
-                                    &mut app.mt5_display_monitor,
-                                    Mt5DisplayMonitor::Device(m.device_name.clone()),
-                                    label,
-                                )
-                                .clicked()
-                            {
-                                monitor_changed = true;
-                            }
-                        }
-                        if ui
-                            .selectable_value(
-                                &mut app.mt5_display_monitor,
-                                Mt5DisplayMonitor::Auto,
-                                "自動 (MT5の前回位置)",
-                            )
-                            .clicked()
-                        {
-                            monitor_changed = true;
-                        }
-                    });
-                if monitor_changed {
-                    app.state_dirty = true;
-                    if let Some(normal_id) = app.mt5_non_minimized_broker {
-                        app.terminal_manager
-                            .apply_maximized_monitor_if_running(normal_id, &app.mt5_display_monitor);
-                    }
-                }
+                        ui.selectable_value(
+                            &mut state.mt5_display_monitor,
+                            Mt5DisplayMonitor::Auto,
+                            "自動 (MT5の前回位置)",
+                        );
+                    })
+                    .response
+                    .on_hover_text(selected_monitor);
             });
-
-            ui.collapsing("Resolved MT5 Executable Paths", |ui| {
-                for b in &app.broker_configs {
-                    let path_str = app
-                        .terminal_manager
-                        .get_exe_path(b.id).map_or_else(|| "Not found".to_string(), |p| p.display().to_string());
-                    ui.label(RichText::new(&b.name).strong());
-                    ui.label(RichText::new(path_str).small().monospace().color(crate::ui::style::TEXT_LABEL));
-                }
-            });
-
-            ui.separator();
-
-            // 5. Window & Display (ウィンドウ・画面サイズ)
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Window & Display (画面・ウィンドウ)")
-                        .strong()
-                        .color(crate::ui::style::SECTION_TITLE),
-                );
-            });
-
-            let mut pin_checked = app.always_on_top;
-            if ui
-                .checkbox(&mut pin_checked, "Always on Top (最前面に固定) [Key: T]")
-                .on_hover_text("ウィンドウを他のアプリケーションの最前面に常に表示します")
-                .clicked()
-            {
-                app.set_always_on_top(ctx, pin_checked);
-            }
-
-
-
-            ui.horizontal(|ui| {
-                let size_str = format!(
-                    "{:.0} × {:.0}{}",
-                    app.window_geometry.inner_size[0],
-                    app.window_geometry.inner_size[1],
-                    if app.window_geometry.maximized { " (最大化)" } else { "" }
-                );
-                ui.label(format!("Current: {size_str}"));
-            });
-
-            ui.horizontal(|ui| {
-                let reset_btn = ui.button(
-                    RichText::new("⟲ 画面サイズをリセット (1100×750)")
-                        .color(crate::ui::style::BUTTON_TEXT)
-                        .strong(),
-                );
-                if reset_btn
-                    .on_hover_text("ウィンドウサイズを規定値（1100×750）に戻し、最大化と拡大率をリセットします [Key: Ctrl+0]")
-                    .clicked()
-                {
-                    app.reset_window_size(ctx);
-                }
-            });
-
-            ui.separator();
-
-            // 6. Shortcuts Guide
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(
-                        "Keys: [S] Settings, [T] Pin/Top, [Ctrl+0] Reset Size, [B] Brokers, [P] Pair, [1-8] Metric, [Esc] Close",
+        },
+    );
+    ui.separator();
+    filter.item(ui, "MT5の実行ファイル パス terminal64.exe", |ui| {
+        ui.collapsing("MT5の実行ファイル", |ui| {
+            for b in &app.broker_configs {
+                let path = app
+                    .terminal_manager
+                    .get_exe_path(b.id)
+                    .map_or_else(|| "未設定".to_string(), |p| p.display().to_string());
+                ui.strong(&b.name);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&path)
+                            .small()
+                            .monospace()
+                            .color(style::TEXT_LABEL),
                     )
-                    .color(crate::ui::style::TEXT_FAINT)
-                    .small(),
-                );
-            });
+                    .truncate(),
+                )
+                .on_hover_text(path);
+            }
         });
     });
-    app.show_quick_settings = is_open;
+}
+
+fn shortcuts(ui: &mut Ui, trades: bool, filter: &mut Filter<'_>) {
+    ui.spacing_mut().item_spacing.y = 4.0;
+    let items = [
+        ("下段を Quote Path に変更", "1"),
+        ("下段を Tick Candle に変更", "2"),
+        ("下段のチャートを切り替え", "Q / Tab"),
+        ("ブローカー一覧", "B"),
+        ("強調する業者のペアを変更", "P / Shift + P"),
+        ("設定", "S / ,"),
+        ("最前面に固定", "T"),
+        ("画面サイズをリセット", "Ctrl + 0"),
+        ("設定を閉じる", "Esc"),
+    ];
+    for (action, keys) in items
+        .into_iter()
+        .chain(trades.then_some(("取引表示を切り替え", "V / Ctrl + P")))
+    {
+        filter.item(ui, &format!("ショートカット {action} {keys}"), |ui| {
+            Frame::new()
+                .fill(style::SURFACE)
+                .corner_radius(6)
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().interact_size.y = 22.0;
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let keys_width =
+                            keys.len() as f32 * 6.6 + if keys.contains('/') { 30.0 } else { 16.0 };
+                        let action_width = ui.available_width() - keys_width - 6.0;
+                        ui.allocate_ui(vec2(action_width, 22.0), |ui| {
+                            ui.add(egui::Label::new(action).wrap());
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            for (n, key) in keys.rsplit(" / ").enumerate() {
+                                if n > 0 {
+                                    ui.colored_label(style::OUTLINE, "/");
+                                }
+                                Frame::new()
+                                    .fill(style::HIGH)
+                                    .stroke(Stroke::new(1.0, style::BORDER))
+                                    .corner_radius(6)
+                                    .inner_margin(Margin::symmetric(7, 3))
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new(key).monospace());
+                                    });
+                            }
+                        });
+                    });
+                });
+        });
+    }
 }

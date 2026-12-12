@@ -132,7 +132,13 @@ impl TickEngine {
             } else {
                 None
             },
-            recent_diff_series: self.pair_tracker.series(),
+            // The dashboard still publishes current differences to snapshot consumers.
+            // Only full projections need a copy of the historical series.
+            recent_diff_series: if include_analytics {
+                self.pair_tracker.series()
+            } else {
+                Vec::new()
+            },
             latest_match: self
                 .latest_pair_match
                 .as_ref()
@@ -214,33 +220,37 @@ impl TickEngine {
         );
         consensus.total_count = self.config.brokers.len();
 
-        // 2. Breadth & Active Burst Clusters
-        let current_breadth = Some(self.burst_detector.compute_breadth_with_stale_brokers(
-            self.config.brokers.len(),
-            stale_brokers,
-            now_mono,
-        ));
-        let mut active_clusters = Vec::new();
-        if let Some(c_up) = self.burst_detector.detect_cluster_at(
-            MoveDirection::Up,
-            self.config.brokers.len(),
-            consensus.fresh_count,
-            now_mono,
-            stale_brokers,
-        ) {
-            active_clusters.push(c_up);
-        }
-        if let Some(c_down) = self.burst_detector.detect_cluster_at(
-            MoveDirection::Down,
-            self.config.brokers.len(),
-            consensus.fresh_count,
-            now_mono,
-            stale_brokers,
-        ) {
-            active_clusters.push(c_down);
-        }
+        let (current_breadth, active_clusters) = if include_analytics {
+            let current_breadth = Some(self.burst_detector.compute_breadth_with_stale_brokers(
+                self.config.brokers.len(),
+                stale_brokers,
+                now_mono,
+            ));
+            let mut active_clusters = Vec::new();
+            if let Some(c_up) = self.burst_detector.detect_cluster_at(
+                MoveDirection::Up,
+                self.config.brokers.len(),
+                consensus.fresh_count,
+                now_mono,
+                stale_brokers,
+            ) {
+                active_clusters.push(c_up);
+            }
+            if let Some(c_down) = self.burst_detector.detect_cluster_at(
+                MoveDirection::Down,
+                self.config.brokers.len(),
+                consensus.fresh_count,
+                now_mono,
+                stale_brokers,
+            ) {
+                active_clusters.push(c_down);
+            }
 
-        // 3. Broker Fingerprints & Hypotheses (skipped in runtime 60Hz snapshots when UI does not consume them)
+            (current_breadth, active_clusters)
+        } else {
+            (None, Vec::new())
+        };
+
         let (fingerprints, hypotheses) = if include_analytics {
             let mut fingerprints = HashMap::with_capacity(self.fingerprint_trackers.len());
             for (&bid, ft) in &self.fingerprint_trackers {

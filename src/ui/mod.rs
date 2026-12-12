@@ -8,6 +8,8 @@ pub mod icon;
 pub mod settings;
 pub mod shared;
 pub(crate) mod style;
+#[cfg(windows)]
+mod title_bar;
 
 #[cfg(test)]
 pub(crate) mod test_support;

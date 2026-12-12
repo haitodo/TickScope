@@ -4,8 +4,11 @@
 //! into high-definition, noise-filtered candlesticks, ignoring sub-threshold price vibration
 //! and canceling bidirectional noise within the threshold.
 
-use super::super::common::{chart_plot_rect, price_decimals_for_pip, CHART_HEADER_HEIGHT};
+use super::super::common::{
+    chart_plot_rect, grid_steps, price_decimals_for_pip, CHART_HEADER_HEIGHT, STRIP_HEIGHT,
+};
 use super::super::theme::ChartTheme;
+use crate::ui::style;
 use egui::{Color32, FontId, Pos2, Rect, Stroke};
 
 pub use crate::core::models::TickCandleBar;
@@ -122,6 +125,7 @@ pub fn draw_tick_candle_view(
     rect: Rect,
     candles: &[TickCandleBar],
     broker_name: &str,
+    offset_sec: i64,
     pip_size: f64,
     bar_width: f32,
     show_current_price: bool,
@@ -130,13 +134,28 @@ pub fn draw_tick_candle_view(
 ) {
     painter.rect_filled(rect, 4.0, theme.bg_color);
 
+    super::super::common::info_strip(painter, rect);
+    let label_color =
+        super::super::theme::broker_color_by_name(broker_name).unwrap_or(style::MUTED);
+    painter.circle_filled(
+        rect.min + egui::vec2(12.0, STRIP_HEIGHT * 0.5),
+        4.0,
+        label_color,
+    );
     if candles.is_empty() {
+        painter.text(
+            rect.min + egui::vec2(24.0, STRIP_HEIGHT * 0.5),
+            egui::Align2::LEFT_CENTER,
+            broker_name,
+            FontId::monospace(11.0),
+            style::TEXT,
+        );
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            format!("Waiting for tick data for {broker_name}..."),
+            format!("{broker_name}   ティックの受信待ち"),
             FontId::proportional(14.0),
-            Color32::GRAY,
+            style::MUTED,
         );
         return;
     }
@@ -196,18 +215,18 @@ pub fn draw_tick_candle_view(
         plot_rect.top() + (norm as f32) * plot_rect.height()
     };
 
-    // Precompute candle count per completed 1-minute block
-    let mut block_counts = Vec::new();
-    let mut current_block_len = 0usize;
-    for c in candles {
-        if c.is_minute_changed && current_block_len > 0 {
-            block_counts.push(current_block_len);
-            current_block_len = 1;
-        } else {
-            current_block_len += 1;
-        }
-    }
-    let ongoing_block_count = current_block_len;
+    // Count only the current minute and the completed blocks visible in the plot.
+    let mut remaining = candles;
+    let mut minute_size = || {
+        let start = remaining
+            .iter()
+            .rposition(|bar| bar.is_minute_changed)
+            .unwrap_or(0);
+        let count = remaining.len() - start;
+        remaining = &remaining[..start];
+        count
+    };
+    let ongoing_block_count = minute_size();
 
     // O(1) hover detection using direct bar-index projection
     let mut hovered_candle: Option<(&TickCandleBar, f32)> = None;
@@ -221,60 +240,47 @@ pub fn draw_tick_candle_view(
                     if center_x >= plot_rect.left() - candle_width
                         && (pos.x - center_x).abs() <= step_x * 0.5
                     {
-                        hovered_candle =
-                            Some((&candles[candles.len() - 1 - i_from_end], center_x));
+                        hovered_candle = Some((&candles[candles.len() - 1 - i_from_end], center_x));
                     }
                 }
             }
         }
     }
 
-    // Header info (interactive on hover)
     let latest = candles.last().unwrap();
-    let header_text = if let Some((hc, _)) = hovered_candle {
-        let h_day_sec = hc.time_sec.rem_euclid(86400);
-        let h_hrs = h_day_sec / 3600;
-        let h_mins = (h_day_sec % 3600) / 60;
-        let h_secs = h_day_sec % 60;
-        let h_diff = (hc.close - hc.open) / pip_size;
+    let bar = hovered_candle.map_or(latest, |(bar, _)| bar);
+    let change = (bar.close - bar.open) / pip_size;
+    let details = if hovered_candle.is_some() {
+        let time = (bar.time_sec + offset_sec).rem_euclid(86400);
         format!(
-            "{} | HOVER [{:02}:{:02}:{:02}] | O: {:.prec$} H: {:.prec$} L: {:.prec$} C: {:.prec$} ({diff:+.1}p)",
-            broker_name,
-            h_hrs, h_mins, h_secs,
-            hc.open, hc.high, hc.low, hc.close,
-            diff = h_diff,
-            prec = price_prec,
+            "{broker_name}  |  {:02}:{:02}:{:02}    O {:.p$}   H {:.p$}   L {:.p$}   C {:.p$}  ({change:+.1}p)",
+            time / 3600,
+            time / 60 % 60,
+            time % 60,
+            bar.open,
+            bar.high,
+            bar.low,
+            bar.close,
+            p = price_prec
         )
     } else {
-        let net_change = latest.close - latest.open;
-        let net_pips = net_change / pip_size;
-        format!(
-            "{} | Tick Candle [0.2p] | Visible: {}/{} bars | Curr 1m: {} bars | Close: {:.prec$} ({net_pips:+.1}p)",
-            broker_name,
-            visible_candles.len(),
-            candles.len(),
-            ongoing_block_count,
-            latest.close,
-            net_pips = net_pips,
-            prec = price_prec,
-        )
-    };
-
-    let header_color = if hovered_candle.is_some() {
-        Color32::from_rgb(255, 215, 100) // Gold when inspecting
-    } else {
-        Color32::from_rgb(220, 230, 245)
+        format!("{broker_name} | Tick Candle [0.2p] | Visible: {}/{} bars | Curr 1m: {ongoing_block_count} bars | Close: {:.price_prec$} ({change:+.1}p)",
+            visible_candles.len(), candles.len(), bar.close)
     };
     painter.text(
-        Pos2::new(plot_rect.left() + 4.0, rect.top() + 12.0),
+        rect.min + egui::vec2(24.0, STRIP_HEIGHT * 0.5),
         egui::Align2::LEFT_CENTER,
-        header_text,
-        FontId::monospace(12.0),
-        header_color,
+        details,
+        FontId::monospace(11.0),
+        if hovered_candle.is_some() {
+            style::WARNING
+        } else {
+            style::TEXT
+        },
     );
 
     // Horizontal grid lines & price labels on right margin
-    let num_grid_lines = 4;
+    let num_grid_lines = grid_steps(plot_rect, 4);
     for i in 0..=num_grid_lines {
         let ratio = i as f64 / num_grid_lines as f64;
         let p = price_min + ratio * price_span;
@@ -288,20 +294,24 @@ pub fn draw_tick_candle_view(
             Stroke::new(0.5_f32, theme.grid_color),
         );
 
+        if show_current_price && (price_to_y(latest.close) - y).abs() < 17.0 {
+            continue;
+        }
         painter.text(
-            Pos2::new(plot_rect.right() + 6.0, y),
-            egui::Align2::LEFT_CENTER,
+            Pos2::new(rect.right() - 10.0, y),
+            egui::Align2::RIGHT_CENTER,
             format!("{p:.prec$}", prec = price_prec),
-            FontId::monospace(10.0),
-            Color32::from_rgb(140, 155, 175),
+            FontId::monospace(11.0),
+            style::TEXT_AXIS,
         );
     }
 
-    let bull_color = Color32::from_rgb(0, 211, 126); // Emerald Green
-    let bear_color = Color32::from_rgb(239, 83, 80); // Coral Red
+    let bull_color = super::super::theme::COLOR_OANDA;
+    let bear_color = super::super::theme::COLOR_TRADEVIEW;
     let doji_color = Color32::from_rgb(180, 180, 190);
 
     // Render candles and 1-minute boundary lines from right to left
+    let mut last_label_x = f32::INFINITY;
     for (i_from_end, candle) in candles.iter().rev().enumerate() {
         let center_x = right_edge - (i_from_end as f32) * step_x;
         if center_x < plot_rect.left() - candle_width {
@@ -311,16 +321,10 @@ pub fn draw_tick_candle_view(
         // 1-minute boundary line & timestamp caption
         // Positioned cleanly in the gap BETWEEN the previous candle and the new minute candle
         if candle.is_minute_changed {
-            // Always pop in lockstep with completed 1-minute blocks even if the boundary line
-            // falls outside the visible plot clip rect.
-            let bars_in_min = if i_from_end + 1 < candles.len() {
-                block_counts.pop()
-            } else {
-                None
-            };
+            let bars_in_min = (i_from_end + 1 < candles.len()).then(&mut minute_size);
             let line_x = center_x - step_x * 0.5;
             if line_x >= plot_rect.left() && line_x <= plot_rect.right() {
-                let day_sec = candle.time_sec.rem_euclid(86400);
+                let day_sec = (candle.time_sec + offset_sec).rem_euclid(86400);
                 let hrs = day_sec / 3600;
                 let mins = (day_sec % 3600) / 60;
                 let is_hour_start = mins == 0;
@@ -340,27 +344,22 @@ pub fn draw_tick_candle_view(
                     line_stroke,
                 );
 
-                // Time label in footer (HH:MM on hour/5m marks, :MM elsewhere to prevent crowding)
-                let time_str = if is_hour_start || mins % 5 == 0 {
-                    format!("{hrs:02}:{mins:02}")
-                } else {
-                    format!(":{mins:02}")
-                };
-                let label_color = if is_hour_start {
-                    Color32::from_rgb(180, 220, 255)
-                } else {
-                    Color32::from_rgb(100, 160, 220)
-                };
-                painter.text(
-                    Pos2::new(line_x, plot_rect.bottom() + 10.0),
-                    egui::Align2::CENTER_CENTER,
-                    time_str,
-                    FontId::monospace(9.0),
-                    label_color,
-                );
+                let label_fits = last_label_x - line_x >= 50.0 && line_x > plot_rect.left() + 21.0;
+                if label_fits {
+                    last_label_x = line_x;
+                    painter.text(
+                        Pos2::new(line_x, plot_rect.bottom() + 10.0),
+                        egui::Align2::CENTER_CENTER,
+                        format!("{hrs:02}:{mins:02}"),
+                        FontId::monospace(11.0),
+                        style::MUTED,
+                    );
+                }
 
                 // Volatility / Activity badge at top of the boundary (number of bars formed in completed minute)
-                if let Some(bars_in_min) = bars_in_min {
+                if let Some(bars_in_min) =
+                    bars_in_min.filter(|_| label_fits && plot_rect.height() >= 85.0)
+                {
                     let badge_color = if bars_in_min >= 20 {
                         Color32::from_rgb(255, 190, 60) // High Volatility (Gold)
                     } else if bars_in_min >= 10 {
@@ -372,7 +371,7 @@ pub fn draw_tick_candle_view(
                         Pos2::new(line_x, plot_rect.top() + 8.0),
                         egui::Align2::CENTER_CENTER,
                         format!("{bars_in_min}b"),
-                        FontId::monospace(8.5),
+                        FontId::monospace(10.0),
                         badge_color,
                     );
                 }
@@ -436,8 +435,8 @@ pub fn draw_tick_candle_view(
             let norm_y = (pos.y - plot_rect.top()) / plot_rect.height();
             let hover_price = price_max - (norm_y as f64) * price_span;
             let hover_badge_rect = Rect::from_center_size(
-                Pos2::new(plot_rect.right() + 32.0, pos.y),
-                egui::Vec2::new(54.0, 14.0),
+                Pos2::new(plot_rect.right() + 36.0, pos.y),
+                egui::Vec2::new(64.0, 17.0),
             );
             painter.rect_filled(hover_badge_rect, 2.0, Color32::from_rgb(30, 45, 65));
             painter.rect_stroke(
@@ -450,7 +449,7 @@ pub fn draw_tick_candle_view(
                 hover_badge_rect.center(),
                 egui::Align2::CENTER_CENTER,
                 format!("{hover_price:.prec$}", prec = price_prec),
-                FontId::monospace(10.0),
+                FontId::monospace(11.0),
                 Color32::from_rgb(180, 220, 255),
             );
         }
@@ -471,8 +470,8 @@ pub fn draw_tick_candle_view(
         );
 
         let badge_rect = Rect::from_center_size(
-            Pos2::new(plot_rect.right() + 32.0, cur_y),
-            egui::Vec2::new(54.0, 14.0),
+            Pos2::new(plot_rect.right() + 36.0, cur_y),
+            egui::Vec2::new(64.0, 17.0),
         );
         painter.rect_filled(badge_rect, 2.0, Color32::from_rgb(45, 55, 75));
         painter.rect_stroke(
@@ -485,7 +484,7 @@ pub fn draw_tick_candle_view(
             badge_rect.center(),
             egui::Align2::CENTER_CENTER,
             format!("{:.prec$}", latest.close, prec = price_prec),
-            FontId::monospace(10.0),
+            FontId::monospace(11.0),
             Color32::from_rgb(255, 225, 80),
         );
     }
@@ -561,6 +560,7 @@ mod tests {
                     rect,
                     &candles,
                     "Broker Test",
+                    0,
                     0.01,
                     5.0,
                     true,
@@ -574,6 +574,7 @@ mod tests {
                     rect,
                     &candles,
                     "Broker Test",
+                    0,
                     0.01,
                     1.0,
                     false,

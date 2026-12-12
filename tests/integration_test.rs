@@ -450,7 +450,7 @@ fn test_warmup_ticks_populate_realtime_quote_history_across_past_window() {
             symbol: "USDJPY".to_string(),
             point_size: 0.001,
             pip_size: 0.01,
-            utc_offset_sec: 0,
+            utc_offset_sec: 7200,
             utc_verified: true,
             auto_utc_offset: false,
             timezone_rule: TimezoneRule::Fixed,
@@ -475,7 +475,7 @@ fn test_warmup_ticks_populate_realtime_quote_history_across_past_window() {
     for sec in 0..30 {
         warmup_ticks.push(TickRecord {
             sequence: 1 + sec as u64,
-            broker_time_msc: 1_700_000_000_000 + sec * 1000, // 30s ago to now
+            broker_time_msc: 1_700_007_200_000 + sec * 1000, // server time (UTC+2)
             ea_elapsed_us: 10,
             bid: 150.0 + sec as f64 * 0.01,
             ask: 150.02 + sec as f64 * 0.01,
@@ -514,6 +514,24 @@ fn test_warmup_ticks_populate_realtime_quote_history_across_past_window() {
     engine.on_ingress_item(IngressItem::Frame(rf));
 
     let proj = engine.make_projection_at(UtcMs(1_700_000_030_000), current_mono_ns);
+
+    assert_eq!(
+        proj.tick_candles[&10].last().unwrap().time_sec,
+        1_700_000_029
+    );
+    let dashboard =
+        engine.make_projection_at_with_analytics(UtcMs(1_700_000_030_000), current_mono_ns, false);
+    assert_eq!(dashboard.tick_candles, proj.tick_candles);
+    assert_eq!(dashboard.realtime_quote_points, proj.realtime_quote_points);
+    assert!(dashboard
+        .active_pair_comparison
+        .unwrap()
+        .recent_diff_series
+        .is_empty());
+    assert!(dashboard.current_breadth.is_none());
+    assert!(dashboard.active_clusters.is_empty());
+    assert!(proj.active_pair_comparison.is_some());
+    assert!(proj.current_breadth.is_some());
 
     // 1. Verify realtime_quote_points are populated
     assert_eq!(

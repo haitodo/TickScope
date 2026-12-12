@@ -1,6 +1,6 @@
 use super::common::{
     chart_plot_rect, draw_chart_clock_badge, price_decimals_for_pip, resolve_chart_offset_ms,
-    CHART_HEADER_HEIGHT, PRICE_AXIS_WIDTH,
+    PRICE_AXIS_WIDTH, STRIP_HEIGHT,
 };
 use super::scale::{
     draw_clip_marker, extract_valid_quote_candidates_for_mode, resolve_candle_follow_scale,
@@ -153,11 +153,12 @@ pub fn draw_candlestick_chart_for_brokers_with_trades(
     theme: &ChartTheme,
     trade_items: Option<(&[ReplayTrade], &[ReplayTrade], u32)>,
 ) {
-    draw_candlestick_chart_for_brokers_with_trades_impl(
+    paint_candlesticks(
         None,
         painter,
         rect,
         candle_view,
+        broker_ids,
         broker_ids,
         broker_overviews,
         bar_width,
@@ -205,11 +206,12 @@ pub fn draw_candlestick_chart_for_brokers_with_trades_interactive(
     is_replay: bool,
     chart_timezone: &mut ChartTimeZone,
 ) {
-    draw_candlestick_chart_for_brokers_with_trades_impl(
+    paint_candlesticks(
         Some(ui),
         painter,
         rect,
         candle_view,
+        broker_ids,
         broker_ids,
         broker_overviews,
         bar_width,
@@ -232,12 +234,14 @@ pub fn draw_candlestick_chart_for_brokers_with_trades_interactive(
     );
 }
 
-fn draw_candlestick_chart_for_brokers_with_trades_impl(
+/// Keep legend entries in their configured slots even when some plots are hidden.
+pub(crate) fn paint_candlesticks(
     mut ui: Option<&mut egui::Ui>,
     painter: &egui::Painter,
     rect: Rect,
     candle_view: Option<&CandleView>,
     broker_ids: &[BrokerId],
+    legend_ids: &[BrokerId],
     broker_overviews: &[BrokerOverview],
     bar_width: f32,
     scale_mode: CandlePriceScaleMode,
@@ -256,9 +260,31 @@ fn draw_candlestick_chart_for_brokers_with_trades_impl(
     display_now_utc: UtcMs,
     is_replay: bool,
     chart_timezone: &mut ChartTimeZone,
-) {
+) -> Option<BrokerId> {
     painter.rect_filled(rect, 4.0, theme.bg_color);
-    let plot_rect = chart_plot_rect(rect, CHART_HEADER_HEIGHT);
+    super::common::info_strip(painter, rect);
+    let mut legend = rect;
+    if matches!(scale_mode, CandlePriceScaleMode::Fixed(_)) {
+        legend.max.x -= 260.0;
+    }
+    let entries = legend_ids.iter().copied().enumerate().map(|(index, id)| {
+        let name = crate::ui::shared::broker_name(broker_overviews, id, "Broker");
+        let color = broker_color_for_name(
+            theme,
+            Some(name),
+            crate::ui::shared::broker_index(broker_overviews, id, index),
+        );
+        let opacity = if broker_ids.contains(&id) { 1.0 } else { 0.4 };
+        (
+            id,
+            color.gamma_multiply(opacity),
+            format!("{name} [{id}]"),
+            crate::ui::style::TEXT.gamma_multiply(opacity),
+        )
+    });
+    let (clicked, header_height) =
+        super::common::draw_legend(painter, legend, entries, ui.as_deref());
+    let plot_rect = chart_plot_rect(rect, header_height);
     let pointer_pos = ui.as_ref().and_then(|u| u.input(|i| i.pointer.hover_pos()));
     let target_broker_id = selected_broker
         .or_else(|| broker_ids.first().copied())
@@ -270,7 +296,7 @@ fn draw_candlestick_chart_for_brokers_with_trades_impl(
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Waiting for Candle Data...",
+                "ローソク足のデータ待ち",
                 egui::FontId::proportional(14.0),
                 Color32::GRAY,
             );
@@ -285,7 +311,7 @@ fn draw_candlestick_chart_for_brokers_with_trades_impl(
                 target_broker_id,
                 broker_overviews,
             );
-            return;
+            return clicked;
         }
     };
 
@@ -319,7 +345,7 @@ fn draw_candlestick_chart_for_brokers_with_trades_impl(
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            "Waiting for Broker Candle Data...",
+            "ブローカーのデータ待ち",
             egui::FontId::proportional(14.0),
             Color32::GRAY,
         );
@@ -334,7 +360,7 @@ fn draw_candlestick_chart_for_brokers_with_trades_impl(
             target_broker_id,
             broker_overviews,
         );
-        return;
+        return clicked;
     }
 
     let broker_count = broker_ids.len() as f32;
@@ -352,9 +378,7 @@ fn draw_candlestick_chart_for_brokers_with_trades_impl(
 
     // Precompute per-broker slice & colors once per frame instead of per-candle lookups.
     struct BrokerRenderInfo<'a> {
-        broker_id: BrokerId,
         slots: &'a [crate::core::models::CandleSlot],
-        name: &'a str,
         color: Color32,
         dim_color: Color32,
     }
@@ -369,9 +393,7 @@ fn draw_candlestick_chart_for_brokers_with_trades_impl(
                 .map(|b| b.name.as_str());
             let color = broker_color_for_name(theme, overview_name, color_index);
             broker_infos.push(BrokerRenderInfo {
-                broker_id,
                 slots: slots.as_slice(),
-                name: overview_name.unwrap_or("Broker"),
                 color,
                 dim_color: dim_candle_color(color),
             });
@@ -434,11 +456,11 @@ fn draw_candlestick_chart_for_brokers_with_trades_impl(
                 painter.text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
-                    "Waiting for Tick Data...",
+                    "ティックの受信待ち",
                     egui::FontId::proportional(14.0),
                     Color32::GRAY,
                 );
-                return;
+                return clicked;
             }
         }
         CandlePriceScaleMode::Fixed(span_pips) => {
@@ -471,8 +493,38 @@ fn draw_candlestick_chart_for_brokers_with_trades_impl(
         plot_rect.top() + (normalized as f32) * plot_rect.height()
     };
 
-    // Draw horizontal price grid lines
-    let grid_steps = 4;
+    let target_overview = broker_overviews
+        .iter()
+        .find(|b| b.broker_id == target_broker_id);
+    let line_price = if show_current_price {
+        target_overview
+            .and_then(|b| b.latest_quote.as_ref())
+            .map(|q| match price_mode {
+                PriceMode::Bid => q.bid,
+                PriceMode::Ask => q.ask,
+                PriceMode::Mid => q.mid,
+            })
+            .or_else(|| {
+                view.slots_by_broker
+                    .get(&target_broker_id)
+                    .and_then(|slots| {
+                        slots
+                            .iter()
+                            .rev()
+                            .find_map(|s| s.ohlc.as_ref().map(|o| o.close))
+                    })
+            })
+            .or(fallback_price)
+    } else {
+        None
+    };
+    // Compare the final label positions, including the bottom margin above the clock.
+    let badge_y = |y: f32| y.min(plot_rect.bottom() - 9.0);
+    let current_label_y = line_price
+        .map(price_to_y)
+        .filter(|y| plot_rect.y_range().contains(*y))
+        .map(badge_y);
+    let grid_steps = super::common::grid_steps(plot_rect, 4);
     for i in 0..=grid_steps {
         let p = chart_min + (price_range / f64::from(grid_steps)) * f64::from(i);
         let y = price_to_y(p);
@@ -483,12 +535,16 @@ fn draw_candlestick_chart_for_brokers_with_trades_impl(
             ],
             Stroke::new(1.0_f32, theme.grid_color),
         );
+        let label_y = y.min(plot_rect.bottom() - 7.0);
+        if current_label_y.is_some_and(|cy| (cy - label_y).abs() < 17.0) {
+            continue;
+        }
         painter.text(
-            Pos2::new(rect.right() - 4.0, y - 2.0),
-            egui::Align2::RIGHT_BOTTOM,
+            Pos2::new(rect.right() - 10.0, label_y),
+            egui::Align2::RIGHT_CENTER,
             format!("{p:.price_decimals$}"),
             egui::FontId::monospace(11.0),
-            crate::ui::style::TEXT_SUBDUED,
+            crate::ui::style::TEXT_AXIS,
         );
     }
 
@@ -497,13 +553,13 @@ fn draw_candlestick_chart_for_brokers_with_trades_impl(
         let detail_str = match &follow_status {
             Some(FollowStatusInfo::Median { valid_brokers, .. }) => {
                 if *valid_brokers >= 3 {
-                    format!("(Median, {valid_brokers} brokers)")
+                    format!("中央値  {valid_brokers}社")
                 } else if *valid_brokers == 2 {
-                    "(Mid of 2 brokers)".to_string()
+                    "2社平均".to_string()
                 } else if *valid_brokers == 1 {
-                    "(1 broker)".to_string()
+                    "1社".to_string()
                 } else {
-                    "(0 brokers - Hold)".to_string()
+                    "更新待ち".to_string()
                 }
             }
             Some(FollowStatusInfo::MarginEdge {
@@ -514,12 +570,12 @@ fn draw_candlestick_chart_for_brokers_with_trades_impl(
             }) => {
                 let side_str = if *is_top { "High" } else { "Low" };
                 if *valid_brokers > 0 {
-                    format!("(Edge {side_str}: {edge_broker_name} {edge_age_ms}ms)")
+                    format!("{side_str}  {edge_broker_name}  {edge_age_ms}ms")
                 } else {
-                    "(Edge: 0 brokers - Hold)".to_string()
+                    "更新待ち".to_string()
                 }
             }
-            Some(FollowStatusInfo::NoValidQuotes { .. }) => "(0 valid quotes - Hold)".to_string(),
+            Some(FollowStatusInfo::NoValidQuotes { .. }) => "更新待ち".to_string(),
             None => String::new(),
         };
         let half_span_str = if (half_span.fract()).abs() < 1e-4 {
@@ -530,9 +586,12 @@ fn draw_candlestick_chart_for_brokers_with_trades_impl(
             format!("{half_span:.2}")
         };
         painter.text(
-            Pos2::new(rect.right() - PRICE_AXIS_WIDTH - 6.0, rect.top() + 6.0),
-            egui::Align2::RIGHT_TOP,
-            format!("Fixed: ±{half_span_str} pip {detail_str}"),
+            Pos2::new(
+                rect.right() - PRICE_AXIS_WIDTH - 6.0,
+                rect.top() + STRIP_HEIGHT * 0.5,
+            ),
+            egui::Align2::RIGHT_CENTER,
+            format!("±{half_span_str} pip   {detail_str}"),
             egui::FontId::monospace(11.0),
             crate::ui::style::TEXT_OVERLAY,
         );
@@ -542,7 +601,7 @@ fn draw_candlestick_chart_for_brokers_with_trades_impl(
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            "Waiting for Candle Data in current window...\n(Ensure broker UTC offset is verified)",
+            "表示期間のデータがありません。ブローカーの時差設定を確認してください。",
             egui::FontId::proportional(13.0),
             crate::ui::style::TEXT_FAINT,
         );
@@ -603,17 +662,13 @@ fn draw_candlestick_chart_for_brokers_with_trades_impl(
             let day_ms = local_ms.rem_euclid(86_400_000);
             let hrs = day_ms / 3_600_000;
             let mins = (day_ms % 3_600_000) / 60_000;
-            let label = if is_hour_boundary {
-                format!("{hrs:02}:00")
-            } else {
-                format!("{mins:02}:00")
-            };
+            let label = format!("{hrs:02}:{mins:02}");
             painter.text(
                 Pos2::new(slot_boundary_x, plot_rect.bottom() + 9.0),
                 egui::Align2::CENTER_CENTER,
                 label,
-                egui::FontId::monospace(9.0),
-                Color32::from_rgba_unmultiplied(140, 175, 210, 110),
+                egui::FontId::monospace(11.0),
+                crate::ui::style::MUTED,
             );
         }
     }
@@ -664,49 +719,6 @@ fn draw_candlestick_chart_for_brokers_with_trades_impl(
         }
     }
 
-    // Keep the mapping visible when multiple brokers overlap at the same
-    // price. The legend uses broker identity colors only.
-    let mut legend_x = rect.left() + 8.0;
-    let mut legend_y = rect.top() + 6.0;
-    let mut hidden_legends = 0;
-    for info in &broker_infos {
-        let label = format!("{} [{}]", info.name, info.broker_id);
-        let width = 8.0 + label.len() as f32 * 7.0 + 12.0;
-        if legend_x + width > rect.right() - 8.0 {
-            legend_x = rect.left() + 8.0;
-            legend_y += 14.0;
-        }
-        if legend_y + 12.0 > plot_rect.top() {
-            hidden_legends += 1;
-            continue;
-        }
-        painter.rect_filled(
-            Rect::from_min_size(
-                Pos2::new(legend_x, legend_y + 2.0),
-                egui::Vec2::new(7.0, 7.0),
-            ),
-            1.0,
-            info.color,
-        );
-        painter.text(
-            Pos2::new(legend_x + 11.0, legend_y),
-            egui::Align2::LEFT_TOP,
-            label,
-            egui::FontId::monospace(10.0),
-            info.color,
-        );
-        legend_x += width;
-    }
-    if hidden_legends > 0 {
-        painter.text(
-            Pos2::new(rect.right() - PRICE_AXIS_WIDTH - 6.0, rect.top() + 20.0),
-            egui::Align2::RIGHT_TOP,
-            format!("+{hidden_legends} brokers"),
-            egui::FontId::monospace(11.0),
-            crate::ui::style::TEXT_SUBDUED,
-        );
-    }
-
     let live_market_price = fallback_price.or_else(|| {
         broker_overviews
             .iter()
@@ -735,81 +747,59 @@ fn draw_candlestick_chart_for_brokers_with_trades_impl(
     }
 
     // Draw current price line and price axis badge for selected broker
-    if show_current_price {
-        let target_broker_id = selected_broker.or_else(|| broker_ids.first().copied());
-        if let Some(target_id) = target_broker_id {
-            let target_overview = broker_overviews.iter().find(|b| b.broker_id == target_id);
-            let cur_price = target_overview
-                .and_then(|b| b.latest_quote.as_ref())
-                .map(|q| match price_mode {
-                    PriceMode::Bid => q.bid,
-                    PriceMode::Ask => q.ask,
-                    PriceMode::Mid => q.mid,
-                })
-                .or_else(|| {
-                    view.slots_by_broker.get(&target_id).and_then(|slots| {
-                        slots
-                            .iter()
-                            .rev()
-                            .find_map(|s| s.ohlc.as_ref().map(|o| o.close))
-                    })
-                })
-                .or(fallback_price);
+    if let Some(price) = line_price {
+        let target_id = target_broker_id;
+        let cur_y = price_to_y(price);
+        if cur_y >= plot_rect.top() && cur_y <= plot_rect.bottom() {
+            let broker_index = broker_ids
+                .iter()
+                .position(|&id| id == target_id)
+                .unwrap_or(0);
+            let color_index =
+                crate::ui::shared::broker_index(broker_overviews, target_id, broker_index);
+            let target_name = target_overview.map(|b| b.name.as_str());
+            let broker_color = broker_color_for_name(theme, target_name, color_index);
 
-            if let Some(price) = cur_price {
-                let cur_y = price_to_y(price);
-                if cur_y >= plot_rect.top() && cur_y <= plot_rect.bottom() {
-                    let broker_index = broker_ids
-                        .iter()
-                        .position(|&id| id == target_id)
-                        .unwrap_or(0);
-                    let color_index =
-                        crate::ui::shared::broker_index(broker_overviews, target_id, broker_index);
-                    let target_name = target_overview.map(|b| b.name.as_str());
-                    let broker_color = broker_color_for_name(theme, target_name, color_index);
+            // 1. Current price horizontal line across the plot
+            painter.line_segment(
+                [
+                    Pos2::new(plot_rect.left(), cur_y),
+                    Pos2::new(plot_rect.right() + 4.0, cur_y),
+                ],
+                Stroke::new(1.0_f32, broker_color.gamma_multiply(0.85)),
+            );
 
-                    // 1. Current price horizontal line across the plot
-                    painter.line_segment(
-                        [
-                            Pos2::new(plot_rect.left(), cur_y),
-                            Pos2::new(plot_rect.right() + 4.0, cur_y),
-                        ],
-                        Stroke::new(1.0_f32, broker_color.gamma_multiply(0.85)),
-                    );
+            // 2. Current price badge on the right price axis
+            let axis_left = plot_rect.right();
+            let axis_right = rect.right();
+            if axis_right > axis_left + 24.0 {
+                let full_price = format!("{price:.price_decimals$}");
+                let font_id = egui::FontId::monospace(11.0);
+                let galley = painter.layout_no_wrap(full_price, font_id, Color32::WHITE);
+                let text_w = galley.size().x;
+                let badge_w = (text_w + 12.0).clamp(64.0, 80.0);
+                let badge_h = 17.0;
 
-                    // 2. Current price badge on the right price axis
-                    let axis_left = plot_rect.right();
-                    let axis_right = rect.right();
-                    if axis_right > axis_left + 24.0 {
-                        let full_price = format!("{price:.price_decimals$}");
-                        let font_id = egui::FontId::monospace(10.0);
-                        let galley = painter.layout_no_wrap(full_price, font_id, Color32::WHITE);
-                        let text_w = galley.size().x;
-                        let badge_w = (text_w + 8.0).clamp(54.0, 84.0);
-                        let badge_h = 15.0;
+                let badge_rect = Rect::from_center_size(
+                    Pos2::new(axis_left + badge_w * 0.5 + 4.0, badge_y(cur_y)),
+                    egui::vec2(badge_w, badge_h),
+                );
 
-                        let badge_rect = Rect::from_center_size(
-                            Pos2::new(axis_left + badge_w * 0.5 + 4.0, cur_y),
-                            egui::vec2(badge_w, badge_h),
-                        );
-
-                        painter.rect_filled(badge_rect, 2.0, Color32::from_rgb(30, 40, 55));
-                        painter.rect_stroke(
-                            badge_rect,
-                            2.0,
-                            Stroke::new(1.0_f32, broker_color),
-                            egui::StrokeKind::Middle,
-                        );
-                        painter.galley(
-                            Pos2::new(
-                                badge_rect.center().x - text_w * 0.5,
-                                badge_rect.center().y - galley.size().y * 0.5,
-                            ),
-                            galley,
-                            Color32::WHITE,
-                        );
-                    }
-                }
+                painter.rect_filled(badge_rect, 2.0, Color32::from_rgb(30, 40, 55));
+                painter.rect_stroke(
+                    badge_rect,
+                    2.0,
+                    Stroke::new(1.0_f32, broker_color),
+                    egui::StrokeKind::Middle,
+                );
+                painter.galley(
+                    Pos2::new(
+                        badge_rect.center().x - text_w * 0.5,
+                        badge_rect.center().y - galley.size().y * 0.5,
+                    ),
+                    galley,
+                    Color32::WHITE,
+                );
             }
         }
     }
@@ -833,13 +823,13 @@ fn draw_candlestick_chart_for_brokers_with_trades_impl(
             let axis_right = rect.right();
             if axis_right > axis_left + 24.0 {
                 let full_price = format!("{hover_price:.price_decimals$}");
-                let font_id = egui::FontId::monospace(10.0);
+                let font_id = egui::FontId::monospace(11.0);
                 let galley = painter.layout_no_wrap(full_price, font_id, Color32::WHITE);
                 let text_w = galley.size().x;
-                let badge_w = (text_w + 8.0).clamp(54.0, 84.0);
-                let badge_h = 15.0;
+                let badge_w = (text_w + 12.0).clamp(64.0, 80.0);
+                let badge_h = 17.0;
 
-                let badge_cy = pos.y.clamp(plot_rect.top() + 8.0, plot_rect.bottom() - 8.0);
+                let badge_cy = badge_y(pos.y);
                 let badge_rect = Rect::from_center_size(
                     Pos2::new(axis_left + badge_w * 0.5 + 4.0, badge_cy),
                     egui::vec2(badge_w, badge_h),
@@ -951,7 +941,7 @@ fn draw_candlestick_chart_for_brokers_with_trades_impl(
                         if let Some(ohlc) = slot_opt.and_then(|s| s.ohlc.as_ref()) {
                             let diff_pips = (ohlc.close - ohlc.open) / pip_size;
                             let header_info = format!(
-                                "{b_name} | HOVER [{hrs:02}:{mins:02}:{secs:02}] | O: {:.prec$} H: {:.prec$} L: {:.prec$} C: {:.prec$} ({diff_pips:+.1}p)",
+                                "{b_name}   {hrs:02}:{mins:02}:{secs:02}    O {:.prec$}   H {:.prec$}   L {:.prec$}   C {:.prec$} ({diff_pips:+.1}p)",
                                 ohlc.open, ohlc.high, ohlc.low, ohlc.close,
                                 prec = price_decimals,
                             );
@@ -962,7 +952,7 @@ fn draw_candlestick_chart_for_brokers_with_trades_impl(
                                 Color32::from_rgb(255, 215, 100), // Gold
                             );
                             let bg_rect = Rect::from_min_size(
-                                Pos2::new(plot_rect.left() + 4.0, rect.top() + 21.0),
+                                Pos2::new(plot_rect.left() + 4.0, plot_rect.top() - 6.0),
                                 egui::vec2(galley.size().x + 8.0, 16.0),
                             );
                             painter.rect_filled(
@@ -993,6 +983,7 @@ fn draw_candlestick_chart_for_brokers_with_trades_impl(
         target_broker_id,
         broker_overviews,
     );
+    clicked
 }
 
 fn draw_trade_overlays_impl(
@@ -1421,7 +1412,7 @@ fn draw_price_axis_position_badge(
         crate::ui::chart::theme::trade_tooltip_loss_bg()
     };
 
-    let font_id = egui::FontId::monospace(10.0);
+    let font_id = egui::FontId::monospace(11.0);
     let galley = painter.layout_no_wrap(text, font_id, Color32::WHITE);
     let text_w = galley.size().x;
     let badge_w = (text_w + 6.0).clamp(52.0, 84.0);

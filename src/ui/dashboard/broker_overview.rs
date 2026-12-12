@@ -6,28 +6,34 @@ use crate::ui::style;
 use eframe::egui;
 use egui::{Color32, RichText};
 
-const ROW_HEIGHT: f32 = 30.0;
+const ROW_HEIGHT: f32 = 25.0;
 const GAP: f32 = 8.0;
 const HEADERS: [&str; 11] = [
     "順序",
     "表示",
     "比較",
-    "Broker",
+    "業者",
     "Bid",
     "Ask",
     "Spread",
-    "Quote age",
-    "Feed",
+    "受信後",
+    "接続",
     "対象",
     "MT5",
 ];
 
 // Only the broker name receives extra space. Live values never size columns.
-fn column_widths(available: f32) -> [f32; 11] {
-    let mut widths = [
-        72.0, 30.0, 48.0, 120.0, 80.0, 80.0, 64.0, 76.0, 92.0, 32.0, 92.0,
-    ];
-    let minimum = widths.iter().sum::<f32>() + GAP * 10.0;
+fn column_widths(available: f32, columns: usize) -> [f32; 11] {
+    let mut widths = if available < 870.0 {
+        [
+            72.0, 30.0, 48.0, 82.0, 64.0, 64.0, 56.0, 62.0, 82.0, 32.0, 76.0,
+        ]
+    } else {
+        [
+            72.0, 30.0, 48.0, 120.0, 80.0, 80.0, 64.0, 76.0, 92.0, 32.0, 92.0,
+        ]
+    };
+    let minimum = widths[..columns].iter().sum::<f32>() + GAP * (columns - 1) as f32;
     widths[3] += (available - minimum).max(0.0);
     widths
 }
@@ -95,10 +101,13 @@ pub fn render_broker_overview(app: &mut DashboardApp, ui: &mut egui::Ui, snapsho
 
     let ctx = ui.ctx().clone();
     egui::Panel::top("brokers_overview").show(ui, |ui| {
+        ui.spacing_mut().interact_size.y = 22.0;
+        ui.spacing_mut().button_padding = egui::vec2(7.0, 3.0);
+        ui.spacing_mut().item_spacing.y = 3.0;
         ui.horizontal(|ui| {
-            ui.strong("Brokers");
+            ui.strong("ブローカー");
             ui.label(
-                RichText::new("上から順に、ローソク足の左 → 右")
+                RichText::new("A は Tick Candle の表示元  /  A・B は Quote Path で強調")
                     .small()
                     .color(style::MUTED),
             );
@@ -119,6 +128,7 @@ pub fn render_broker_overview(app: &mut DashboardApp, ui: &mut egui::Ui, snapsho
                         app.show_all_brokers();
                         ui.close();
                     }
+                    if app.is_replay { return; }
                     ui.separator();
                     if ui.button("すべてをMT5一括操作の対象にする").clicked() {
                         let ids: Vec<_> = snapshot
@@ -139,15 +149,17 @@ pub fn render_broker_overview(app: &mut DashboardApp, ui: &mut egui::Ui, snapsho
         });
 
         let ids = app.broker_ids_in_order(&snapshot.broker_overviews);
-        let widths = column_widths(ui.available_width() - 16.0);
-        let table_width = widths.iter().sum::<f32>() + GAP * 10.0;
+        let columns = if app.is_replay { 9 } else { HEADERS.len() };
+        let widths = column_widths(ui.available_width() - 16.0, columns);
+        let table_width = widths[..columns].iter().sum::<f32>() + GAP * (columns - 1) as f32;
         let mut movement = None;
 
         let row_count = ids.len().max(1);
         let content_height = ROW_HEIGHT + (row_count as f32) * (ROW_HEIGHT + 2.0) + 12.0;
         let viewport_h = ctx.content_rect().height();
-        let max_allowed = (viewport_h * 0.60).clamp(190.0, 550.0);
-        let scroll_max_height = content_height.min(max_allowed).max(120.0);
+        // Reserve both chart toolbars and readable price axes on small screens.
+        let max_allowed = (viewport_h - 365.0).clamp(100.0, 480.0);
+        let scroll_max_height = content_height.min(max_allowed);
 
         egui::ScrollArea::both()
             .id_salt("broker_overview_scroll")
@@ -157,12 +169,19 @@ pub fn render_broker_overview(app: &mut DashboardApp, ui: &mut egui::Ui, snapsho
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(GAP, 2.0);
                 ui.horizontal(|ui| {
-                    for (index, header) in HEADERS.iter().enumerate() {
+                    for (index, header) in HEADERS[..columns].iter().enumerate() {
                         cell(ui, widths[index], |ui| {
-                            ui.label(RichText::new(*header).small().color(style::MUTED))
+                            if (4..=7).contains(&index) {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(RichText::new(*header).size(12.0).color(style::MUTED))
+                                        .on_hover_text(if index == 7 { "最後の価格受信からの経過時間" } else { *header });
+                                });
+                                return;
+                            }
+                            ui.label(RichText::new(*header).size(12.0).color(style::MUTED))
                                 .on_hover_text(match index {
-                                    0 => "ハンドルをドラッグ、または↑↓で移動",
-                                    7 => "最後の価格受信からの経過時間",
+                                    0 => "ドラッグまたは矢印でローソク足を左から順に並べ替え",
+                                    2 => "A は Tick Candle の表示元。A・B は Quote Path で強調",
                                     9 => "MT5一括起動・終了の対象",
                                     10 => "端末状態と起動・停止メニュー",
                                     _ => *header,
@@ -260,16 +279,17 @@ pub fn render_broker_overview(app: &mut DashboardApp, ui: &mut egui::Ui, snapsho
                                 }
                             });
                             cell(ui, widths[2], |ui| {
+                                if !visible { ui.disable(); }
                                 if ui
                                     .selectable_label(app.selected_broker_a == id, "A")
-                                    .on_hover_text("比較対象A")
+                                    .on_hover_text("Tick Candle で表示し、Quote Path で強調")
                                     .clicked()
                                 {
                                     app.set_broker_a(id);
                                 }
                                 if ui
                                     .selectable_label(app.selected_broker_b == id, "B")
-                                    .on_hover_text("比較対象B")
+                                    .on_hover_text("Quote Path で強調")
                                     .clicked()
                                 {
                                     app.set_broker_b(id);
@@ -342,6 +362,7 @@ pub fn render_broker_overview(app: &mut DashboardApp, ui: &mut egui::Ui, snapsho
                                 )
                                 .on_hover_text(status_help);
                             });
+                            if app.is_replay { return; }
                             cell(ui, widths[9], |ui| {
                                 let mut target = app.is_mt5_target(id);
                                 if ui

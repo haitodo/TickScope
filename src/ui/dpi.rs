@@ -109,10 +109,8 @@ const WM_EXITSIZEMOVE: u32 = 0x0232;
 #[cfg(windows)]
 const WM_NCDESTROY: u32 = 0x0082;
 
-/// Installs a window subclass that fixes cursor position jumps when dragging
-/// the window between monitors with different DPI scaling factors.
-///
-/// Call once after window creation. Subsequent calls are no-ops.
+/// Share one subclass for the custom title bar and the cross-monitor drag fix.
+/// Returns false when the caller must fall back to native decorations.
 ///
 /// # Safety
 ///
@@ -120,36 +118,32 @@ const WM_NCDESTROY: u32 = 0x0082;
 /// procedure via `SetWindowLongPtrW`; the original procedure is saved and
 /// restored on `WM_NCDESTROY`.
 #[cfg(windows)]
-pub(crate) fn install_dpi_drag_fix(hwnd: isize) {
+pub(crate) fn install_window_hook(hwnd: isize) -> bool {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowLongPtrW, GWL_WNDPROC};
 
     // Guard against double-installation.
     if ORIGINAL_WNDPROC.load(Ordering::Acquire) != 0 {
-        return;
+        return false;
     }
 
     let hwnd = hwnd as HWND;
-    let old =
-        unsafe { SetWindowLongPtrW(hwnd, GWL_WNDPROC, dpi_fix_wndproc as *const () as isize) };
+    let old = unsafe { SetWindowLongPtrW(hwnd, GWL_WNDPROC, window_proc as *const () as isize) };
     if old != 0 {
         ORIGINAL_WNDPROC.store(old, Ordering::Release);
-        log::info!("[DPI Fix] Installed cross-monitor drag fix (subclass wndproc)");
+        true
     } else {
-        log::warn!("[DPI Fix] Failed to install window subclass for DPI drag fix");
+        log::warn!("Failed to install the window hook, using native decorations");
+        false
     }
 }
-
-/// No-op on non-Windows platforms.
-#[cfg(not(windows))]
-pub(crate) fn install_dpi_drag_fix(_hwnd: isize) {}
 
 // ---------------------------------------------------------------------------
 // Subclass window procedure
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
-unsafe extern "system" fn dpi_fix_wndproc(
+unsafe extern "system" fn window_proc(
     hwnd: windows_sys::Win32::Foundation::HWND,
     msg: u32,
     wparam: usize,
@@ -161,6 +155,9 @@ unsafe extern "system" fn dpi_fix_wndproc(
         SWP_NOZORDER, WNDPROC,
     };
 
+    if let Some(result) = super::title_bar::window_message(hwnd, msg, wparam, lparam) {
+        return result;
+    }
     match msg {
         WM_ENTERSIZEMOVE => {
             IN_SIZE_MOVE.store(true, Ordering::Relaxed);

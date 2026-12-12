@@ -115,6 +115,10 @@ impl ChartTimeDisplayMode {
     }
 }
 
+pub(crate) const fn default_chart_split() -> f32 {
+    2.0 / 3.0
+}
+
 const fn default_active_pair() -> (BrokerId, BrokerId) {
     (2, 5)
 }
@@ -235,6 +239,9 @@ pub struct UiState {
     pub bottom_x_axis_mode: ChartXAxisMode,
     #[serde(default)]
     pub bottom_metric: BottomMetric,
+    /// Fraction of the available plotting height given to the upper chart.
+    #[serde(default = "default_chart_split")]
+    pub chart_split: f32,
     #[serde(default)]
     pub show_broker_overview: bool,
     #[serde(default = "default_candle_bar_width")]
@@ -294,6 +301,7 @@ impl Default for UiState {
             top_x_axis_mode: ChartXAxisMode::default(),
             bottom_x_axis_mode: ChartXAxisMode::default(),
             bottom_metric: BottomMetric::default(),
+            chart_split: default_chart_split(),
             show_broker_overview: false,
             hidden_brokers: Vec::new(),
             broker_order: Vec::new(),
@@ -347,6 +355,9 @@ impl UiState {
 
     pub fn sanitize(&mut self) {
         self.window.sanitize();
+        if !self.chart_split.is_finite() || self.chart_split <= 0.0 || self.chart_split >= 1.0 {
+            self.chart_split = default_chart_split();
+        }
         if !VALID_TIMEFRAMES_MS.contains(&self.selected_timeframe_ms) {
             self.selected_timeframe_ms = default_timeframe_ms();
         }
@@ -614,7 +625,8 @@ mod tests {
             candle_follow_criteria: CandleFollowCriteria::MarginEdge,
             top_x_axis_mode: ChartXAxisMode::TickCount,
             bottom_x_axis_mode: ChartXAxisMode::ReceiveTime,
-            bottom_metric: BottomMetric::SpreadDiff,
+            bottom_metric: BottomMetric::QuotePath,
+            chart_split: 0.4,
             show_broker_overview: true,
             hidden_brokers: vec![3, 5],
             broker_order: vec![3, 1, 2],
@@ -680,7 +692,8 @@ mod tests {
             serde_json::from_str(json).expect("should deserialize json with defaults");
         assert_eq!(state.top_x_axis_mode, ChartXAxisMode::TickCount);
         assert_eq!(state.bottom_x_axis_mode, ChartXAxisMode::ReceiveTime);
-        assert_eq!(state.bottom_metric, BottomMetric::MidDiff);
+        assert_eq!(state.bottom_metric, BottomMetric::TickCandle);
+        assert_eq!(state.chart_split, default_chart_split());
         assert!(state.broker_order.is_empty());
         assert_eq!(state.mt5_non_minimized_broker, Some(5));
         assert!(state.always_on_top);
@@ -766,7 +779,8 @@ mod tests {
             candle_follow_criteria: CandleFollowCriteria::Median,
             top_x_axis_mode: ChartXAxisMode::ReceiveTime,
             bottom_x_axis_mode: ChartXAxisMode::ReceiveTime,
-            bottom_metric: BottomMetric::MidDiff,
+            bottom_metric: BottomMetric::TickCandle,
+            chart_split: 1.5,
             show_broker_overview: false,
             hidden_brokers: Vec::new(),
             broker_order: Vec::new(),
@@ -804,6 +818,7 @@ mod tests {
 
         // active_pair should fallback to default (1, 2) since 99, 100 don't exist
         assert_eq!(state.active_pair, (1, 2));
+        assert_eq!(state.chart_split, default_chart_split());
         // timeframe should sanitize to default (10000ms / S10)
         assert_eq!(state.selected_timeframe_ms, default_timeframe_ms());
         // candle_bar_width should sanitize to default

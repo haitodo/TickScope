@@ -1,10 +1,10 @@
 pub mod broker_overview;
 pub mod charts_view;
+mod controls;
 pub mod header;
 pub mod quick_settings;
-pub mod ribbon;
+mod toolbar;
 
-use self::ribbon::draw_state_ribbon;
 use crate::core::models::{BrokerOverview, UiSnapshot};
 use crate::core::ports::{ClockPort, SnapshotExchangePort};
 use crate::core::types::BrokerId;
@@ -17,7 +17,6 @@ use crate::ui::settings::{
     DEFAULT_TICK_CANDLE_BAR_WIDTH, DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, MIN_WINDOW_HEIGHT,
     MIN_WINDOW_WIDTH,
 };
-use crate::ui::shared::broker_name;
 use crate::ui::style;
 use eframe::egui;
 use egui::RichText;
@@ -28,6 +27,30 @@ use std::time::Instant;
 
 pub type PairSelectionHandler = Arc<dyn Fn((BrokerId, BrokerId)) + Send + Sync>;
 
+/// Live and replay share window geometry and the same compact Windows frame.
+pub fn dashboard_viewport(state: &UiState, replay: bool) -> egui::ViewportBuilder {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(if replay {
+            "TickScope [REPLAY]"
+        } else {
+            "TickScope"
+        })
+        .with_decorations(!cfg!(windows))
+        .with_inner_size(state.window.inner_size)
+        .with_min_inner_size([MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT])
+        .with_maximized(state.window.maximized);
+    if let Some(icon) = crate::ui::load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+    if let Some(pos) = crate::ui::dpi::startup_logical_position(&state.window) {
+        viewport = viewport.with_position(egui::pos2(pos[0], pos[1]));
+    }
+    if state.always_on_top {
+        viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnTop);
+    }
+    viewport
+}
+
 pub struct DashboardApp {
     pub(crate) exchange: Arc<dyn SnapshotExchangePort>,
     pub(crate) selected_broker_a: BrokerId,
@@ -35,6 +58,7 @@ pub struct DashboardApp {
     pub(crate) selected_timeframe_ms: i64,
     pub(crate) show_debug_overlay: bool,
     pub(crate) bottom_metric: BottomMetric,
+    pub(crate) chart_split: f32,
     pub(crate) theme: ChartTheme,
     pub(crate) show_candle_context: bool,
     pub(crate) candle_bar_width: f32,
@@ -64,6 +88,7 @@ pub struct DashboardApp {
     pub(crate) style_configured: bool,
     pub(crate) show_broker_overview: bool,
     pub(crate) show_quick_settings: bool,
+    settings_draft: Option<quick_settings::Draft>,
     pub(crate) hidden_brokers: Vec<BrokerId>,
     pub(crate) broker_order: Vec<BrokerId>,
     pub(crate) ui_state_path: Option<PathBuf>,
@@ -72,7 +97,8 @@ pub struct DashboardApp {
     pub(crate) state_dirty: bool,
     pub(crate) last_state_save: std::time::Instant,
     pub(crate) repaint_registered: bool,
-    pub(crate) dpi_drag_fix_installed: bool,
+    window_initialized: bool,
+    integrated_title_bar: bool,
     pub(crate) window_hwnd: Option<isize>,
     pub(crate) initial_placement_grace_frames: u8,
     pub(crate) mt5_minimized: bool,
@@ -108,7 +134,8 @@ impl DashboardApp {
             selected_broker_b: initial_pair.1,
             selected_timeframe_ms: 10000, // Default 10-second candles (S10)
             show_debug_overlay: false,
-            bottom_metric: BottomMetric::TickCandle, // Default: 0.2p Noise-Cancelled Tick Candle
+            bottom_metric: BottomMetric::TickCandle,
+            chart_split: crate::ui::settings::default_chart_split(),
             theme: ChartTheme::default(),
             show_candle_context: true,
             candle_bar_width: DEFAULT_CANDLE_BAR_WIDTH,
@@ -138,6 +165,7 @@ impl DashboardApp {
             style_configured: false,
             show_broker_overview: false,
             show_quick_settings: false,
+            settings_draft: None,
             hidden_brokers: Vec::new(),
             broker_order: Vec::new(),
             ui_state_path: None,
@@ -146,7 +174,8 @@ impl DashboardApp {
             state_dirty: false,
             last_state_save: std::time::Instant::now(),
             repaint_registered: false,
-            dpi_drag_fix_installed: false,
+            window_initialized: false,
+            integrated_title_bar: cfg!(windows),
             window_hwnd: None,
             initial_placement_grace_frames: 0,
             mt5_minimized: true,
@@ -204,6 +233,7 @@ impl DashboardApp {
         self.bottom_x_axis_mode = state.bottom_x_axis_mode;
         self.show_broker_overview = state.show_broker_overview;
         self.bottom_metric = state.bottom_metric;
+        self.chart_split = state.chart_split;
         self.hidden_brokers.clone_from(&state.hidden_brokers);
         self.broker_order.clone_from(&state.broker_order);
         self.window_geometry = state.window.clone();
@@ -308,6 +338,7 @@ impl DashboardApp {
             bottom_x_axis_mode: self.bottom_x_axis_mode,
             show_broker_overview: self.show_broker_overview,
             bottom_metric: self.bottom_metric,
+            chart_split: self.chart_split,
             active_pair: self.selected_pair(),
             hidden_brokers: self.hidden_brokers.clone(),
             broker_order: self.broker_order.clone(),
@@ -815,6 +846,7 @@ impl DashboardApp {
         let prev_candle_follow = self.candle_follow_criteria;
         let prev_top_xaxis = self.top_x_axis_mode;
         let prev_bottom_xaxis = self.bottom_x_axis_mode;
+        let prev_timezone = self.chart_timezone;
         let prev_overview = self.show_broker_overview;
         let prev_metric = self.bottom_metric;
         let prev_mt5_minimized = self.mt5_minimized;
@@ -824,8 +856,10 @@ impl DashboardApp {
         let prev_always_on_top = self.always_on_top;
 
         // Poll MT5 process statuses asynchronously so Win32 snapshots never block UI rendering.
-        self.terminal_manager
-            .poll_status_async(&self.broker_configs, &self.discovered_terminals);
+        if !self.is_replay {
+            self.terminal_manager
+                .poll_status_async(&self.broker_configs, &self.discovered_terminals);
+        }
         #[cfg(windows)]
         if let Some(auto_login) = &mut self.oanda_auto_login {
             auto_login.sync(&self.terminal_manager, &self.exchange);
@@ -861,31 +895,10 @@ impl DashboardApp {
                 self.last_diagnostics_snapshot_revision = snapshot.snapshot_revision;
             }
         }
-        let name_a = broker_name(&snapshot.broker_overviews, self.selected_broker_a, "A");
-        let name_b = broker_name(&snapshot.broker_overviews, self.selected_broker_b, "B");
-
-        // 1. Top Panel: Header context controls and HUD
-        header::render_top_header(self, ui, &snapshot, name_a, name_b);
-
-        // 2. Broker Overview panel of ALL configured brokers (collapsible)
-        broker_overview::render_broker_overview(self, ui, &snapshot);
-
-        // 3. State Ribbon at Bottom
-        egui::Panel::bottom("state_ribbon").show(ui, |ui| {
-            draw_state_ribbon(
-                ui,
-                &snapshot.broker_overviews,
-                &snapshot.consensus,
-                &snapshot.active_clusters,
-                &snapshot.current_breadth,
-            );
-        });
-
-        // 4. Keyboard Shortcuts
         self.handle_hotkeys(&ctx, &snapshot);
-
-        // 5. Main Charts Area
-        charts_view::render_charts_view(self, ui, &snapshot, name_a, name_b);
+        header::render_top_header(self, ui, &snapshot);
+        broker_overview::render_broker_overview(self, ui, &snapshot);
+        charts_view::render_charts_view(self, ui, &snapshot);
 
         // Check if any interactive UI settings changed during this frame
         if self.show_candle_context != prev_candle
@@ -899,6 +912,7 @@ impl DashboardApp {
             || self.candle_follow_criteria != prev_candle_follow
             || self.top_x_axis_mode != prev_top_xaxis
             || self.bottom_x_axis_mode != prev_bottom_xaxis
+            || self.chart_timezone != prev_timezone
             || self.show_broker_overview != prev_overview
             || self.bottom_metric != prev_metric
             || self.mt5_minimized != prev_mt5_minimized
@@ -999,41 +1013,29 @@ impl DashboardApp {
     }
 
     fn handle_hotkeys(&mut self, ctx: &egui::Context, snapshot: &UiSnapshot) {
-        let mut reset_size_requested = false;
+        if ctx
+            .input(|i| (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(egui::Key::Num0))
+        {
+            self.reset_window_size(ctx);
+            return;
+        }
+        if self.show_quick_settings {
+            // The search editor and the modal own text and navigation keys.
+            if !ctx.egui_wants_keyboard_input()
+                && ctx.input(|i| i.key_pressed(egui::Key::S) || i.key_pressed(egui::Key::Comma))
+            {
+                self.show_quick_settings = false;
+            }
+            return;
+        }
         let mut toggle_always_on_top = false;
         ctx.input(|i| {
-            if (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(egui::Key::Num0) {
-                reset_size_requested = true;
-            } else if i.key_pressed(egui::Key::Num1) {
+            if i.key_pressed(egui::Key::Num1) {
                 self.bottom_metric = BottomMetric::QuotePath;
             } else if i.key_pressed(egui::Key::Num2) {
                 self.bottom_metric = BottomMetric::TickCandle;
-            } else if i.key_pressed(egui::Key::Num3) {
-                self.bottom_metric = BottomMetric::MidDiff;
-            } else if i.key_pressed(egui::Key::Num4) {
-                self.bottom_metric = BottomMetric::BidAskDiff;
-            } else if i.key_pressed(egui::Key::Num5) {
-                self.bottom_metric = BottomMetric::SpreadDiff;
-            } else if i.key_pressed(egui::Key::Num6) {
-                self.bottom_metric = BottomMetric::LeadLag;
-            } else if i.key_pressed(egui::Key::Num7) {
-                self.bottom_metric = BottomMetric::MidDispersion;
-            } else if i.key_pressed(egui::Key::Num8) {
-                self.bottom_metric = BottomMetric::MoveBreadthView;
-            } else if i.key_pressed(egui::Key::Num9) {
-                self.bottom_metric = BottomMetric::QuotePersistence;
-            } else if i.key_pressed(egui::Key::Q) {
-                if self.bottom_metric == BottomMetric::QuotePath {
-                    self.bottom_metric = BottomMetric::TickCandle;
-                } else {
-                    self.bottom_metric = BottomMetric::QuotePath;
-                }
-            } else if i.key_pressed(egui::Key::Tab) {
-                if i.modifiers.shift {
-                    self.bottom_metric = self.bottom_metric.prev();
-                } else {
-                    self.bottom_metric = self.bottom_metric.next();
-                }
+            } else if i.key_pressed(egui::Key::Q) || i.key_pressed(egui::Key::Tab) {
+                self.bottom_metric = self.bottom_metric.next();
             } else if i.key_pressed(egui::Key::V)
                 || ((i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(egui::Key::P))
             {
@@ -1048,20 +1050,12 @@ impl DashboardApp {
             } else if i.key_pressed(egui::Key::T) {
                 toggle_always_on_top = true;
             } else if i.key_pressed(egui::Key::Escape) {
-                if self.show_quick_settings {
-                    self.show_quick_settings = false;
-                } else if self.show_broker_overview {
-                    self.show_broker_overview = false;
-                }
+                self.show_broker_overview = false;
             }
         });
 
         if toggle_always_on_top {
             self.toggle_always_on_top(ctx);
-        }
-
-        if reset_size_requested {
-            self.reset_window_size(ctx);
         }
     }
 
@@ -1170,19 +1164,25 @@ impl eframe::App for DashboardApp {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
         #[cfg(windows)]
-        if !self.dpi_drag_fix_installed {
-            self.dpi_drag_fix_installed = true;
+        if !self.window_initialized {
+            self.window_initialized = true;
+            self.integrated_title_bar = false;
             if let Ok(handle) = frame.window_handle() {
                 if let RawWindowHandle::Win32(win32) = handle.as_ref() {
                     let hwnd = win32.hwnd.get();
                     self.window_hwnd = Some(hwnd);
-                    crate::ui::dpi::install_dpi_drag_fix(hwnd);
+                    self.integrated_title_bar = crate::ui::dpi::install_window_hook(hwnd);
                     crate::ui::dpi::apply_initial_window_placement(hwnd, &self.window_geometry);
                     self.initial_placement_grace_frames = 2;
                     if let Some(auto_login) = &mut self.oanda_auto_login {
                         auto_login.set_owner(hwnd);
                     }
                 }
+            }
+            if !self.integrated_title_bar {
+                // Keep the OS title bar and resize handles if subclassing failed.
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Decorations(true));
             }
         }
         self.render_ui(ui);

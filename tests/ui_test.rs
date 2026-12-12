@@ -336,84 +336,6 @@ fn test_candlestick_fixed_slot_width_and_responsive_slots() {
 fn test_bottom_metric_shortcuts_and_cycling() {
     use tick_scope::ui::chart::BottomMetric;
 
-    // 1. Cycling tests
-    assert_eq!(BottomMetric::MidDiff.next(), BottomMetric::BidAskDiff);
-    assert_eq!(BottomMetric::BidAskDiff.next(), BottomMetric::SpreadDiff);
-    assert_eq!(BottomMetric::SpreadDiff.next(), BottomMetric::LeadLag);
-    assert_eq!(BottomMetric::LeadLag.next(), BottomMetric::MidDispersion);
-    assert_eq!(
-        BottomMetric::MidDispersion.next(),
-        BottomMetric::MoveBreadthView
-    );
-    assert_eq!(
-        BottomMetric::MoveBreadthView.next(),
-        BottomMetric::QuotePersistence
-    );
-    assert_eq!(
-        BottomMetric::QuotePersistence.next(),
-        BottomMetric::QuotePath
-    );
-    assert_eq!(BottomMetric::QuotePath.next(), BottomMetric::TickCandle);
-    assert_eq!(BottomMetric::TickCandle.next(), BottomMetric::MidDiff);
-
-    assert_eq!(BottomMetric::MidDiff.prev(), BottomMetric::TickCandle);
-    assert_eq!(BottomMetric::TickCandle.prev(), BottomMetric::QuotePath);
-    assert_eq!(
-        BottomMetric::QuotePath.prev(),
-        BottomMetric::QuotePersistence
-    );
-    assert_eq!(
-        BottomMetric::QuotePersistence.prev(),
-        BottomMetric::MoveBreadthView
-    );
-    assert_eq!(
-        BottomMetric::MoveBreadthView.prev(),
-        BottomMetric::MidDispersion
-    );
-    assert_eq!(BottomMetric::MidDispersion.prev(), BottomMetric::LeadLag);
-    assert_eq!(BottomMetric::LeadLag.prev(), BottomMetric::SpreadDiff);
-    assert_eq!(BottomMetric::SpreadDiff.prev(), BottomMetric::BidAskDiff);
-    assert_eq!(BottomMetric::BidAskDiff.prev(), BottomMetric::MidDiff);
-
-    // 2. Key mapping tests
-    assert_eq!(
-        BottomMetric::from_key_number(1),
-        Some(BottomMetric::QuotePath)
-    );
-    assert_eq!(
-        BottomMetric::from_key_number(2),
-        Some(BottomMetric::TickCandle)
-    );
-    assert_eq!(
-        BottomMetric::from_key_number(3),
-        Some(BottomMetric::MidDiff)
-    );
-    assert_eq!(
-        BottomMetric::from_key_number(4),
-        Some(BottomMetric::BidAskDiff)
-    );
-    assert_eq!(
-        BottomMetric::from_key_number(5),
-        Some(BottomMetric::SpreadDiff)
-    );
-    assert_eq!(
-        BottomMetric::from_key_number(6),
-        Some(BottomMetric::LeadLag)
-    );
-    assert_eq!(
-        BottomMetric::from_key_number(7),
-        Some(BottomMetric::MidDispersion)
-    );
-    assert_eq!(
-        BottomMetric::from_key_number(8),
-        Some(BottomMetric::MoveBreadthView)
-    );
-    assert_eq!(
-        BottomMetric::from_key_number(9),
-        Some(BottomMetric::QuotePersistence)
-    );
-
-    // 3. UI Key input event simulation
     let run_id = RunId([3u8; 16]);
     let snap = Arc::new(UiSnapshot {
         schema_revision: 1,
@@ -439,250 +361,365 @@ fn test_bottom_metric_shortcuts_and_cycling() {
 
     let ctx = egui::Context::default();
 
-    // Simulate pressing Key 1 (Num1) -> QuotePath
-    let mut input1 = egui::RawInput::default();
-    input1.events.push(egui::Event::Key {
-        key: egui::Key::Num1,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: egui::Modifiers::NONE,
-    });
-    let _ = run_headless(&ctx, input1, |ui| {
-        app.render_ui(ui);
-    });
-    assert_eq!(app.bottom_metric(), BottomMetric::QuotePath);
-
-    // Simulate pressing Key 2 (Num2) -> TickCandle
-    let mut input2 = egui::RawInput::default();
-    input2.events.push(egui::Event::Key {
-        key: egui::Key::Num2,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: egui::Modifiers::NONE,
-    });
-    let _ = run_headless(&ctx, input2, |ui| {
-        app.render_ui(ui);
-    });
-    assert_eq!(app.bottom_metric(), BottomMetric::TickCandle);
-
-    // Simulate pressing Key 3 (Num3) -> MidDiff
-    let mut input3 = egui::RawInput::default();
-    input3.events.push(egui::Event::Key {
-        key: egui::Key::Num3,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: egui::Modifiers::NONE,
-    });
-    let _ = run_headless(&ctx, input3, |ui| {
-        app.render_ui(ui);
-    });
-    assert_eq!(app.bottom_metric(), BottomMetric::MidDiff);
-
-    // Simulate pressing Key 4 (Num4) -> BidAskDiff
-    let mut input4 = egui::RawInput::default();
-    input4.events.push(egui::Event::Key {
-        key: egui::Key::Num4,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: egui::Modifiers::NONE,
-    });
-    let _ = run_headless(&ctx, input4, |ui| {
-        app.render_ui(ui);
-    });
-    assert_eq!(app.bottom_metric(), BottomMetric::BidAskDiff);
-
-    // Simulate pressing Key 6 (Num6) -> LeadLag
-    let mut input6 = egui::RawInput::default();
-    input6.events.push(egui::Event::Key {
-        key: egui::Key::Num6,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: egui::Modifiers::NONE,
-    });
-    let _ = run_headless(&ctx, input6, |ui| {
-        app.render_ui(ui);
-    });
-    assert_eq!(app.bottom_metric(), BottomMetric::LeadLag);
-
-    // Simulate pressing Tab -> should cycle to Mid Dispersion
-    let mut input_tab = egui::RawInput::default();
-    input_tab.events.push(egui::Event::Key {
-        key: egui::Key::Tab,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: egui::Modifiers::NONE,
-    });
-    let _ = run_headless(&ctx, input_tab, |ui| {
-        app.render_ui(ui);
-    });
-    assert_eq!(app.bottom_metric(), BottomMetric::MidDispersion);
-
-    // Simulate pressing Shift+Tab -> should cycle back to LeadLag
-    let mut input_shift_tab = egui::RawInput::default();
-    input_shift_tab
-        .events
-        .push(egui::Event::ModifiersChanged(egui::Modifiers::SHIFT));
-    input_shift_tab.events.push(egui::Event::Key {
-        key: egui::Key::Tab,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: egui::Modifiers::SHIFT,
-    });
-    let _ = run_headless(&ctx, input_shift_tab, |ui| {
-        app.render_ui(ui);
-    });
-    assert_eq!(app.bottom_metric(), BottomMetric::LeadLag);
-
-    // Simulate pressing Key 1 (Num1) -> should switch to QuotePath
-    let mut input8 = egui::RawInput::default();
-    input8
-        .events
-        .push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
-    input8.events.push(egui::Event::Key {
-        key: egui::Key::Num1,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: egui::Modifiers::NONE,
-    });
-    let _ = run_headless(&ctx, input8, |ui| {
-        app.render_ui(ui);
-    });
-    assert_eq!(app.bottom_metric(), BottomMetric::QuotePath);
+    use egui::Key::*;
+    for (key, shift, expected) in [
+        (Num1, false, BottomMetric::QuotePath),
+        (Num2, false, BottomMetric::TickCandle),
+        (Q, false, BottomMetric::QuotePath),
+        (Tab, false, BottomMetric::TickCandle),
+        (Tab, true, BottomMetric::QuotePath),
+    ]
+    .into_iter()
+    .chain(
+        [Num3, Num4, Num5, Num6, Num7, Num8, Num9].map(|key| (key, false, BottomMetric::QuotePath)),
+    ) {
+        let modifiers = egui::Modifiers {
+            shift,
+            ..Default::default()
+        };
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::ModifiersChanged(modifiers));
+        for pressed in [true, false] {
+            input.events.push(egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            });
+        }
+        let _ = run_headless(&ctx, input, |ui| app.render_ui(ui));
+        assert_eq!(app.bottom_metric(), expected, "{key:?} shift={shift}");
+    }
 }
 
 #[test]
 fn test_all_bottom_metrics_render_headless() {
     use tick_scope::ui::chart::BottomMetric;
 
-    let run_id = RunId([4u8; 16]);
     let snap = Arc::new(UiSnapshot {
-        schema_revision: 1,
-        snapshot_revision: 1,
-        projection_revision: 1,
-        run_id,
-        built_mono_ns: MonoNs(100_000_000),
-        processed_watermark_ns: MonoNs(100_000_000),
-        display_now_utc: UtcMs(1000),
         active_pair: (1, 2),
         broker_overviews: vec![
             BrokerOverview {
                 broker_id: 1,
-                name: "Broker A".to_string(),
-                symbol: "USDJPY".to_string(),
-                latest_quote: None,
-                min_spread: None,
-                max_spread: None,
-                health: HealthState::default(),
-                tick_rate_1s: 5.0,
-                active_utc_offset_sec: 0,
-                is_auto_offset: false,
+                name: "Broker A".into(),
+                active_utc_offset_sec: 7200,
+                ..Default::default()
             },
             BrokerOverview {
                 broker_id: 2,
-                name: "Broker B".to_string(),
-                symbol: "USDJPY".to_string(),
-                latest_quote: None,
-                min_spread: None,
-                max_spread: None,
-                health: HealthState::default(),
-                tick_rate_1s: 5.0,
-                active_utc_offset_sec: 0,
-                is_auto_offset: false,
+                name: "Broker B".into(),
+                ..Default::default()
             },
         ],
-        active_pair_comparison: Some(PairComparison {
-            broker_a: 1,
-            broker_b: 2,
-            as_of_mono_ns: MonoNs(100_000_000),
-            bid_diff: Some(0.002),
-            ask_diff: Some(0.003),
-            mid_diff: Some(0.0025),
-            spread_diff: Some(0.001),
-            recent_diff_series: vec![
-                DiffPoint {
-                    mono_ns: MonoNs(90_000_000),
-                    bid_diff: 0.001,
-                    ask_diff: 0.002,
-                    mid_diff: 0.0015,
-                    spread_diff: 0.001,
-                },
-                DiffPoint {
-                    mono_ns: MonoNs(100_000_000),
-                    bid_diff: 0.002,
-                    ask_diff: 0.003,
-                    mid_diff: 0.0025,
-                    spread_diff: 0.001,
-                },
-            ],
-            latest_match: Some(LeadLagMatch {
-                match_id: 42,
-                leader: 1,
-                follower: 2,
-                leader_event: MoveEvent {
-                    segment_id: 1,
-                    broker_id: 1,
-                    trigger_sequence: 100,
-                    rx_mono_ns: MonoNs(95_000_000),
-                    direction: MoveDirection::Up,
-                    anchor_mid: 150.000,
-                    current_mid: 150.005,
-                    mid_delta_points: 5.0,
-                    bid_delta: 0.005,
-                    ask_delta: 0.005,
-                    mid_delta: 0.005,
-                    spread_delta: 0.0,
-                    quality: MoveQuality::BothSides,
-                },
-                follower_event: MoveEvent {
-                    segment_id: 1,
-                    broker_id: 2,
-                    trigger_sequence: 102,
-                    rx_mono_ns: MonoNs(98_000_000),
-                    direction: MoveDirection::Up,
-                    anchor_mid: 149.998,
-                    current_mid: 150.003,
-                    mid_delta_points: 5.0,
-                    bid_delta: 0.005,
-                    ask_delta: 0.005,
-                    mid_delta: 0.005,
-                    spread_delta: 0.0,
-                    quality: MoveQuality::BothSides,
-                },
-                t_leader: MonoNs(95_000_000),
-                t_follower: MonoNs(98_000_000),
-                signed_delta_ns: 3_000_000,
-                abs_delta_ns: 3_000_000,
-                raw_delta_ms: 3.0,
-                ema_delta_ms: Some(2.8),
-                segment_id: 1,
-            }),
-            ema_lead_lag_ms: Some(2.8),
-        }),
-        active_candles: None,
-        candle_views: HashMap::new(),
-        diagnostics: Vec::new(),
+        tick_candles: HashMap::from([(
+            1,
+            vec![TickCandleBar {
+                open: 150.0,
+                high: 150.01,
+                low: 150.0,
+                close: 150.01,
+                time_sec: 3600,
+                is_confirmed: true,
+                is_minute_changed: true,
+            }],
+        )]),
+        realtime_quote_points: vec![RealtimeQuotePoint {
+            mono_ns: MonoNs(0),
+            broker_mids: HashMap::from([(1, 150.01)]),
+            consensus_mid: Some(150.01),
+        }],
         ..Default::default()
     });
 
-    let exchange = Arc::new(SnapshotExchange::new(snap));
-    let mut app = DashboardApp::new(exchange, (1, 2));
-    let ctx = egui::Context::default();
+    for size in [egui::vec2(800.0, 500.0), egui::vec2(1100.0, 750.0)] {
+        let mut app = DashboardApp::new(Arc::new(SnapshotExchange::new(snap.clone())), (1, 2));
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let _ = run_headless(&ctx, input.clone(), |ui| app.render_ui(ui));
+        for metric in BottomMetric::ALL {
+            app.set_bottom_metric(metric);
+            let output = run_headless(&ctx, input.clone(), |ui| app.render_ui(ui));
+            let labels: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((
+                        t.galley.job.text.trim(),
+                        egui::Rect::from_min_size(t.pos, t.galley.size()),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            assert!(!labels
+                .iter()
+                .any(|(t, _)| t.contains("Target") || t.contains("Indicator")));
+            assert!(labels.iter().any(|(t, _)| *t == "Tick Candle"));
+            assert!(labels.iter().any(|(t, _)| *t == "Quote Path"));
+            let mid = labels.iter().find(|(t, _)| *t == "Mid").unwrap().1;
+            let width = labels.iter().find(|(t, _)| t.ends_with(" px")).unwrap().1;
+            assert!(mid.right() < width.left(), "Mid overlaps width at {size:?}");
+            let shows_axis = labels.iter().any(|(t, _)| *t == "横軸");
+            assert_eq!(shows_axis, metric == BottomMetric::QuotePath);
+            if metric == BottomMetric::TickCandle {
+                // 01:00 UTC is 10:00 in the live chart timezone.
+                assert!(labels.iter().any(|(t, _)| *t == "10:00"));
+            }
+        }
+        let mut state = app.current_ui_state();
+        state.chart_timezone = tick_scope::ui::settings::ChartTimeZone::Server;
+        app = app.with_is_replay(true).with_ui_state(&state);
+        let output = run_headless(&ctx, input, |ui| app.render_ui(ui));
+        assert!(output.shapes.iter().any(|s| matches!(
+            &s.shape,
+            egui::Shape::Text(text) if text.galley.job.text == "03:00"
+        )));
+    }
+}
 
-    // Verify all metrics render successfully without panicking
-    for &metric in &BottomMetric::ALL {
-        app.set_bottom_metric(metric);
-        let _ = run_headless(&ctx, egui::RawInput::default(), |ui| {
-            app.render_ui(ui);
-        });
-        assert_eq!(app.bottom_metric(), metric);
+#[test]
+fn lower_chart_tabs_and_divider_respond_to_pointer() {
+    use egui::{pos2, vec2, Event, PointerButton, Pos2, RawInput, Rect, Shape};
+    use tick_scope::ui::chart::BottomMetric;
+
+    let exchange = Arc::new(SnapshotExchange::new(Arc::new(UiSnapshot::default())));
+    let mut app = DashboardApp::new(exchange.clone(), (1, 2));
+    let ctx = egui::Context::default();
+    let frame = |app: &mut DashboardApp, events: Vec<Event>| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 750.0))),
+            events,
+            ..Default::default()
+        };
+        run_headless(&ctx, input, |ui| app.render_ui(ui))
+    };
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    let _ = frame(&mut app, vec![]);
+    let output = frame(&mut app, vec![]);
+    let tab = output
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(text)
+                if text.galley.job.text.trim() == "Quote Path" && text.pos.y > 200.0 =>
+            {
+                Some(text.pos + text.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let _ = frame(&mut app, vec![Event::PointerMoved(tab), button(tab, true)]);
+    let _ = frame(&mut app, vec![button(tab, false)]);
+    assert_eq!(app.bottom_metric(), BottomMetric::QuotePath);
+    assert!(app.current_ui_state().show_candle_context);
+
+    let handle = output
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.rect.size() == vec2(40.0, 3.0) => Some(r.rect.center()),
+            _ => None,
+        })
+        .unwrap();
+    let before = app.current_ui_state().chart_split;
+    let destination = pos2(handle.x, handle.y - 110.0);
+    let _ = frame(
+        &mut app,
+        vec![Event::PointerMoved(handle), button(handle, true)],
+    );
+    let _ = frame(&mut app, vec![Event::PointerMoved(destination)]);
+    let _ = frame(&mut app, vec![button(destination, false)]);
+    let state = app.current_ui_state();
+    assert!(state.chart_split < before - 0.1);
+    let restored = DashboardApp::new(exchange, (1, 2)).with_ui_state(&state);
+    assert_eq!(restored.current_ui_state().chart_split, state.chart_split);
+}
+
+mod dashboard_controls {
+    use super::*;
+    use egui::{vec2, Context, Event, FullOutput, Key, Pos2, Rect, Shape};
+
+    fn dashboard() -> DashboardApp {
+        let snap = UiSnapshot {
+            broker_overviews: (1..=3)
+                .map(|id| BrokerOverview {
+                    broker_id: id,
+                    name: format!("Broker{id}"),
+                    symbol: "USDJPY".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        DashboardApp::new(Arc::new(SnapshotExchange::new(Arc::new(snap))), (1, 2))
+    }
+
+    fn frame(app: &mut DashboardApp, ctx: &Context, events: Vec<Event>) -> FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 750.0))),
+            events,
+            ..Default::default()
+        };
+        run_headless(ctx, input, |ui| app.render_ui(ui))
+    }
+
+    fn text_position(out: &FullOutput, label: &str) -> Pos2 {
+        out.shapes
+            .iter()
+            .rev()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(t) if t.galley.job.text.trim() == label => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing text {label}"))
+    }
+
+    fn click(app: &mut DashboardApp, ctx: &Context, pos: Pos2) {
+        for pressed in [true, false] {
+            frame(
+                app,
+                ctx,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+    }
+
+    fn open_settings(app: &mut DashboardApp, ctx: &Context) -> FullOutput {
+        app.set_show_quick_settings(true);
+        for _ in 0..3 {
+            frame(app, ctx, vec![]);
+        }
+        frame(app, ctx, vec![])
+    }
+
+    #[test]
+    fn compact_header_omits_the_symbol_and_keeps_the_panel_buttons_active() {
+        let mut app = dashboard();
+        let ctx = Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let out = frame(&mut app, &ctx, vec![]);
+        assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
+            Shape::Text(t) if t.galley.text().contains("USDJPY") && t.pos.y < 32.0)));
+        let broker = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text().contains("3/3  ブローカー") => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let settings = text_position(&out, "設定");
+        assert!(broker.y < 32.0 && settings.y < 32.0);
+        click(&mut app, &ctx, broker);
+        assert!(app.show_broker_overview());
+        click(&mut app, &ctx, settings);
+        assert!(app.show_quick_settings());
+    }
+
+    #[test]
+    fn legend_can_restore_a_hidden_broker_at_the_same_position() {
+        let mut app = dashboard();
+        let ctx = Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let out = frame(&mut app, &ctx, vec![]);
+        let p = text_position(&out, "Broker1 [1]");
+        click(&mut app, &ctx, p);
+        assert!(!app.is_broker_visible(1));
+        assert_ne!(app.selected_pair().0, 1);
+        let hidden = frame(&mut app, &ctx, vec![]);
+        assert_eq!(p, text_position(&hidden, "Broker1 [1]"));
+        click(&mut app, &ctx, p);
+        assert!(app.is_broker_visible(1));
+    }
+
+    #[test]
+    fn settings_cancel_discards_edits_and_save_persists_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut app = dashboard().with_ui_state_path(path.clone());
+        let ctx = Context::default();
+        let before = app.current_ui_state();
+        for (button, save) in [("キャンセル", false), ("設定を保存", true)] {
+            let out = open_settings(&mut app, &ctx);
+            click(&mut app, &ctx, text_position(&out, "常に最前面に表示"));
+            click(&mut app, &ctx, text_position(&out, "最小化して起動"));
+            click(&mut app, &ctx, text_position(&out, "Broker1"));
+            assert_eq!(app.always_on_top(), before.always_on_top);
+            assert!(app.is_broker_visible(1));
+            click(&mut app, &ctx, text_position(&out, button));
+            assert!(!app.show_quick_settings());
+            let state = app.current_ui_state();
+            assert_eq!(state.always_on_top != before.always_on_top, save);
+            assert_eq!(state.mt5_minimized != before.mt5_minimized, save);
+            assert_eq!(!app.is_broker_visible(1), save);
+        }
+        let loaded = tick_scope::ui::settings::load_ui_state(&path).unwrap();
+        assert_eq!(loaded.hidden_brokers, vec![1]);
+        assert_eq!(loaded.always_on_top, app.always_on_top());
+    }
+
+    #[test]
+    fn settings_search_does_not_trigger_dashboard_shortcuts() {
+        let mut app = dashboard();
+        let ctx = Context::default();
+        let before = app.current_ui_state();
+        let out = open_settings(&mut app, &ctx);
+        let pos = text_position(&out, "設定項目を検索...");
+        click(&mut app, &ctx, pos);
+        let mut events = vec![];
+        for key in [Key::S, Key::Num1, Key::B, Key::P, Key::T] {
+            for pressed in [true, false] {
+                events.push(Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Default::default(),
+                });
+            }
+        }
+        events.push(Event::Text("broker1".into()));
+        frame(&mut app, &ctx, events);
+        let filtered = frame(&mut app, &ctx, vec![]);
+        text_position(&filtered, "1 件が一致");
+        assert!(app.show_quick_settings());
+        let state = app.current_ui_state();
+        assert_eq!(state.bottom_metric, before.bottom_metric);
+        assert_eq!(state.show_broker_overview, before.show_broker_overview);
+        assert_eq!(state.active_pair, before.active_pair);
+        assert_eq!(state.always_on_top, before.always_on_top);
+        frame(
+            &mut app,
+            &ctx,
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert!(!app.show_quick_settings());
     }
 }
 
@@ -704,7 +741,7 @@ fn test_ui_settings_persistence_lifecycle() {
             DashboardApp::new(exchange.clone(), (1, 2)).with_ui_state_path(state_file.clone());
 
         app.set_selected_pair(2, 3);
-        app.set_bottom_metric(BottomMetric::SpreadDiff);
+        app.set_bottom_metric(BottomMetric::TickCandle);
         app.set_show_broker_overview(true);
         app.set_candle_bar_width(6.0);
         app.set_candle_show_current_price(false);
@@ -728,7 +765,7 @@ fn test_ui_settings_persistence_lifecycle() {
         };
         let _ = run_headless(&ctx, input, |ui| {
             // Emulate selecting S10
-            app.set_bottom_metric(BottomMetric::LeadLag);
+            app.set_bottom_metric(BottomMetric::QuotePath);
             app.render_ui(ui);
         });
         // Drops here, executing save_state via Drop
@@ -738,7 +775,7 @@ fn test_ui_settings_persistence_lifecycle() {
     assert!(state_file.exists());
     let mut loaded = load_ui_state(&state_file).expect("UI state should load");
     assert_eq!(loaded.active_pair, (2, 3));
-    assert_eq!(loaded.bottom_metric, BottomMetric::LeadLag);
+    assert_eq!(loaded.bottom_metric, BottomMetric::QuotePath);
     assert!(loaded.show_broker_overview);
     assert_eq!(loaded.candle_bar_width, 6.0);
     assert_eq!(loaded.tick_candle_bar_width, 8.0);
@@ -773,7 +810,7 @@ fn test_ui_settings_persistence_lifecycle() {
             .with_ui_state_path(state_file.clone());
 
         assert_eq!(app.selected_pair(), (2, 3));
-        assert_eq!(app.bottom_metric(), BottomMetric::LeadLag);
+        assert_eq!(app.bottom_metric(), BottomMetric::QuotePath);
         assert!(app.show_broker_overview());
         assert_eq!(app.candle_bar_width(), 6.0);
         assert_eq!(app.tick_candle_bar_width(), 8.0);
@@ -1195,7 +1232,7 @@ fn test_quick_settings_small_screen_viewport_constraint() {
             ..egui::RawInput::default()
         };
 
-        let window_id = egui::Id::unique(Some("⚙ Quick Settings"));
+        let window_id = egui::Id::unique(Some("設定"));
         let input1 = raw_input.clone();
         let _ = run_headless(&ctx, input1, |ui| {
             app.render_ui(ui);
@@ -1701,7 +1738,7 @@ fn test_candlestick_chart_current_price_line_toggle() {
 }
 
 #[test]
-fn test_candlestick_price_line_broker_independent_from_indicator() {
+fn test_candlestick_price_line_broker_independent_from_tick_candle() {
     let snap = Arc::new(UiSnapshot::default());
     let exchange = Arc::new(SnapshotExchange::new(snap));
     let mut app = DashboardApp::new(exchange, (1, 2));
@@ -1714,11 +1751,11 @@ fn test_candlestick_price_line_broker_independent_from_indicator() {
     app.set_candle_price_line_broker(Some(3));
     assert_eq!(app.candle_price_line_broker(), Some(3));
 
-    // Change indicator / comparison active pair to broker 2
+    // Change Tick Candle source to broker 2
     app.set_broker_a(2);
     assert_eq!(app.selected_pair().0, 2);
 
-    // Price Line broker remains 3 (completely independent from indicator broker A)
+    // Price Line broker remains 3 (independent of broker A)
     assert_eq!(app.candle_price_line_broker(), Some(3));
 }
 

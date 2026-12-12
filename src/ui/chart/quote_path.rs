@@ -1,11 +1,11 @@
 use super::common::{
-    chart_plot_rect, draw_x_axis_caption, is_live, price_decimals_for_pip, x_axis_coordinate,
-    CHART_HEADER_HEIGHT,
+    chart_plot_rect, draw_legend, grid_steps, is_live, price_decimals_for_pip, x_axis_coordinate,
 };
 use super::theme::{broker_color_for_name, dim_color, ChartTheme};
 use crate::core::models::{BrokerOverview, RealtimeQuotePoint};
 use crate::core::types::{BrokerId, ConnectionState, FreshnessState, MonoNs};
-use egui::{Color32, Pos2, Rect, Stroke};
+use crate::ui::style;
+use egui::{Pos2, Rect, Stroke};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -65,9 +65,9 @@ pub fn draw_realtime_quote_path_chart_with_visibility(
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            "Waiting for Realtime Quote Data...",
+            "気配値の受信待ち",
             egui::FontId::proportional(14.0),
-            Color32::GRAY,
+            style::MUTED,
         );
         return;
     }
@@ -91,8 +91,59 @@ pub fn draw_realtime_quote_path_chart_with_visibility(
     let chart_min = anchor - half_span;
     let chart_max = anchor + half_span;
     let price_range = chart_max - chart_min;
-    let plot_rect = chart_plot_rect(rect, CHART_HEADER_HEIGHT);
     let price_decimals = price_decimals_for_pip(pip_size);
+    let mut ordered_brokers: Vec<(usize, &BrokerOverview)> = broker_overviews
+        .iter()
+        .enumerate()
+        .filter(|(_, broker)| visible_broker_ids.is_none_or(|v| v.contains(&broker.broker_id)))
+        .collect();
+    if let Some(ids) = visible_broker_ids {
+        ordered_brokers.sort_by_key(|(_, b)| ids.iter().position(|&id| id == b.broker_id));
+    }
+    let highlighted = |id| id == selected_pair.0 || id == selected_pair.1;
+    super::common::info_strip(painter, rect);
+    let (_, header_height) = draw_legend(
+        painter,
+        rect,
+        ordered_brokers.iter().map(|(index, broker)| {
+            let role = if broker.broker_id == selected_pair.0 {
+                "A  "
+            } else if broker.broker_id == selected_pair.1 {
+                "B  "
+            } else {
+                ""
+            };
+            let quote = broker.latest_quote.as_ref().map_or_else(
+                || "—".to_string(),
+                |q| format!("{:.*}", price_decimals, q.mid),
+            );
+            let state = match broker.health.connection {
+                ConnectionState::Disconnected => "  切断",
+                ConnectionState::Connecting => "  接続中",
+                ConnectionState::Connected => match broker.health.data_freshness {
+                    FreshnessState::Live => "",
+                    FreshnessState::Stale => "  遅延",
+                    FreshnessState::Unknown => "  待機",
+                },
+            };
+            let text = if !state.is_empty() {
+                style::WARNING
+            } else if highlighted(broker.broker_id) {
+                style::TEXT
+            } else {
+                style::MUTED
+            };
+            (
+                broker.broker_id,
+                broker_color_for_name(theme, Some(&broker.name), *index),
+                format!("{role}{}   {quote}{state}", broker.name),
+                text,
+            )
+        }),
+        None,
+    );
+
+    let plot_rect = chart_plot_rect(rect, header_height);
 
     let price_to_y = |p: f64| -> f32 {
         let normalized = (chart_max - p) / price_range;
@@ -100,7 +151,7 @@ pub fn draw_realtime_quote_path_chart_with_visibility(
     };
 
     // Grid lines
-    let grid_steps = 5;
+    let grid_steps = grid_steps(plot_rect, 5);
     for i in 0..=grid_steps {
         let p = chart_min + (price_range / f64::from(grid_steps)) * f64::from(i);
         let y = price_to_y(p);
@@ -112,108 +163,50 @@ pub fn draw_realtime_quote_path_chart_with_visibility(
             Stroke::new(1.0_f32, theme.grid_color),
         );
         painter.text(
-            Pos2::new(rect.right() - 4.0, y - 2.0),
-            egui::Align2::RIGHT_BOTTOM,
+            Pos2::new(rect.right() - 10.0, y.min(plot_rect.bottom() - 7.0)),
+            egui::Align2::RIGHT_CENTER,
             format!("{p:.price_decimals$}"),
             egui::FontId::monospace(11.0),
             crate::ui::style::TEXT_AXIS,
         );
     }
 
-    // Header and plot have separate rectangles, so neither the legend nor the
-    // price axis obscures the latest part of the line.
-    painter.text(
-        Pos2::new(rect.left() + 6.0, rect.top() + 4.0),
-        egui::Align2::LEFT_TOP,
-        format!("Follow: ±{:.1} pip", price_range / pip_size / 2.0),
-        egui::FontId::monospace(11.0),
-        crate::ui::style::TEXT_OVERLAY,
-    );
-
-    draw_x_axis_caption(painter, rect, x_axis_mode, visible_seconds, visible_ticks);
-
-    let mut ordered_brokers: Vec<(usize, &BrokerOverview)> = broker_overviews
-        .iter()
-        .enumerate()
-        .filter(|(_, broker)| visible_broker_ids.is_none_or(|v| v.contains(&broker.broker_id)))
-        .collect();
-    ordered_brokers.sort_by_key(|(_, broker)| {
-        i32::from(broker.broker_id == selected_pair.0 || broker.broker_id == selected_pair.1)
-    });
-
-    let mut legend_x = rect.left() + 172.0;
-    let mut legend_y = rect.top() + 5.0;
-    let mut hidden_legends = 0;
-    for (index, broker) in &ordered_brokers {
-        let selected = broker.broker_id == selected_pair.0 || broker.broker_id == selected_pair.1;
-        let role = if broker.broker_id == selected_pair.0 {
-            "A"
-        } else if broker.broker_id == selected_pair.1 {
-            "B"
-        } else {
-            "·"
-        };
-        let quote = broker.latest_quote.as_ref().map_or_else(
-            || "--".to_owned(),
-            |quote| format!("{:.*}", price_decimals, quote.mid),
-        );
-        let availability = match broker.health.connection {
-            ConnectionState::Disconnected => " DISCONNECTED",
-            ConnectionState::Connecting => " CONNECTING",
-            ConnectionState::Connected => match broker.health.data_freshness {
-                FreshnessState::Live => "",
-                FreshnessState::Stale => " STALE",
-                FreshnessState::Unknown => " WARMING",
-            },
-        };
-        let label = format!("{} {} {}{}", role, broker.name, quote, availability);
-        let width = 10.0 + label.chars().count() as f32 * 7.0;
-        if legend_x + width > plot_rect.right() - 4.0 {
-            legend_x = rect.left() + 172.0;
-            legend_y += 15.0;
+    // Label positions use the same time/tick span as the plotted samples.
+    let (span, unit) = match x_axis_mode {
+        ChartXAxisMode::ReceiveTime => {
+            let (start, end) = super::common::fixed_time_window(now_mono, visible_seconds);
+            ((end - start) as f64 / 1e9, "s")
         }
-        if legend_y + 12.0 > plot_rect.top() {
-            hidden_legends += 1;
+        ChartXAxisMode::TickCount => (visible_ticks.saturating_sub(1) as f64, " ticks"),
+    };
+    let divisions = (plot_rect.width() / 125.0).clamp(2.0, 6.0) as i32;
+    let mut last_offset = 0;
+    for i in 1..=divisions {
+        let offset = (span * f64::from(i) / f64::from(divisions)).round() as u64;
+        if offset <= last_offset || offset as f64 > span {
             continue;
         }
-        let base_color = broker_color_for_name(theme, Some(&broker.name), *index);
-        painter.line_segment(
-            [
-                Pos2::new(legend_x, legend_y + 6.0),
-                Pos2::new(legend_x + 8.0, legend_y + 6.0),
-            ],
-            Stroke::new(
-                1.0_f32,
-                if selected {
-                    base_color
-                } else {
-                    dim_color(base_color, 130)
-                },
-            ),
-        );
+        last_offset = offset;
+        let x = plot_rect.right() - plot_rect.width() * (offset as f64 / span) as f32;
+        painter.vline(x, plot_rect.y_range(), Stroke::new(1.0, theme.grid_color));
         painter.text(
-            Pos2::new(legend_x + 11.0, legend_y),
-            egui::Align2::LEFT_TOP,
-            label,
-            egui::FontId::monospace(if selected { 11.0 } else { 10.0 }),
-            if selected {
-                base_color
-            } else {
-                dim_color(base_color, 150)
-            },
-        );
-        legend_x += width;
-    }
-    if hidden_legends > 0 {
-        painter.text(
-            Pos2::new(plot_rect.right() - 4.0, rect.top() + 21.0),
-            egui::Align2::RIGHT_TOP,
-            format!("+{hidden_legends} brokers"),
-            egui::FontId::monospace(11.0),
-            crate::ui::style::TEXT_SUBDUED,
+            Pos2::new(x.max(plot_rect.left() + 34.0), plot_rect.bottom() + 10.0),
+            egui::Align2::CENTER_CENTER,
+            format!("-{offset}{unit}"),
+            egui::FontId::monospace(10.5),
+            style::MUTED,
         );
     }
+    painter.text(
+        Pos2::new(plot_rect.right(), plot_rect.bottom() + 10.0),
+        egui::Align2::RIGHT_CENTER,
+        "現在",
+        egui::FontId::proportional(11.0),
+        style::TEXT_AXIS,
+    );
 
+    let painter = painter.with_clip_rect(plot_rect.expand2(egui::vec2(4.0, 0.0)));
+    ordered_brokers.sort_by_key(|(_, broker)| highlighted(broker.broker_id));
     // Skip out-of-window points once via binary search / offset instead of scanning all
     // points once per broker plus once for consensus.
     let first_visible_idx = match x_axis_mode {
@@ -228,18 +221,22 @@ pub fn draw_realtime_quote_path_chart_with_visibility(
     // Draw background brokers first. The selected pair is drawn last in full
     // color, while every broker keeps the same line width.
     for (index, broker) in &ordered_brokers {
-        let selected = broker.broker_id == selected_pair.0 || broker.broker_id == selected_pair.1;
+        let selected = highlighted(broker.broker_id);
         let color = broker_color_for_name(theme, Some(&broker.name), *index);
         let line_color = if selected {
             color
         } else {
-            dim_color(color, if is_live(broker) { 105 } else { 55 })
+            dim_color(color, if is_live(broker) { 155 } else { 70 })
         };
         let mut points: Vec<Pos2> = Vec::with_capacity(visible_slice.len());
         let mut last_x = f32::NEG_INFINITY;
         for (rel_index, pt) in visible_slice.iter().enumerate() {
             let sample_index = first_visible_idx + rel_index;
-            if let Some(&mid) = pt.broker_mids.get(&broker.broker_id).filter(|m| m.is_finite()) {
+            if let Some(&mid) = pt
+                .broker_mids
+                .get(&broker.broker_id)
+                .filter(|m| m.is_finite())
+            {
                 if let Some(x) = x_axis_coordinate(
                     x_axis_mode,
                     plot_rect,
@@ -260,7 +257,7 @@ pub fn draw_realtime_quote_path_chart_with_visibility(
         }
         let last_point = points.last().copied();
         if points.len() >= 2 {
-            painter.add(egui::Shape::line(points, Stroke::new(1.0_f32, line_color)));
+            painter.add(egui::Shape::line(points, Stroke::new(1.4, line_color)));
         }
         if let Some(point) = last_point {
             painter.circle_filled(point, if selected { 3.5 } else { 2.0 }, line_color);

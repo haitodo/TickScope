@@ -4,7 +4,8 @@ use crate::core::types::{BrokerId, ConnectionState, FreshnessState, MonoNs, UtcM
 use crate::ui::settings::ChartTimeDisplayMode;
 use egui::{Color32, Pos2, Rect, Stroke};
 
-pub const CHART_HEADER_HEIGHT: f32 = 40.0;
+pub(super) const STRIP_HEIGHT: f32 = 20.0;
+pub const CHART_HEADER_HEIGHT: f32 = STRIP_HEIGHT + 8.0;
 pub const CHART_FOOTER_HEIGHT: f32 = 18.0;
 pub const PRICE_AXIS_WIDTH: f32 = 88.0;
 
@@ -21,11 +22,6 @@ pub fn chart_plot_rect(rect: Rect, header_height: f32) -> Rect {
 pub fn is_live(broker: &BrokerOverview) -> bool {
     broker.health.connection == ConnectionState::Connected
         && broker.health.data_freshness == FreshnessState::Live
-}
-
-#[must_use]
-pub fn format_price_delta(value: f64) -> String {
-    format!("{value:+.5}")
 }
 
 #[must_use]
@@ -74,26 +70,109 @@ pub fn x_axis_coordinate(
     }
 }
 
-pub fn draw_x_axis_caption(
+/// Keep the last few price labels legible even with the broker panel expanded.
+pub(super) fn grid_steps(plot: Rect, preferred: i32) -> i32 {
+    ((plot.height() / 23.0) as i32).clamp(1, preferred)
+}
+
+pub(super) fn info_strip(painter: &egui::Painter, rect: Rect) {
+    let mut strip = rect;
+    strip.set_height(STRIP_HEIGHT);
+    painter.rect_filled(
+        strip,
+        egui::CornerRadius {
+            nw: 6,
+            ne: 6,
+            ..Default::default()
+        },
+        crate::ui::style::LOW.gamma_multiply(0.4),
+    );
+    painter.hline(
+        strip.x_range(),
+        strip.bottom(),
+        Stroke::new(1.0, crate::ui::style::DIVIDER),
+    );
+}
+
+/// Lay out at most two rows, measuring the actual font (including CJK fallback).
+pub(super) fn draw_legend(
     painter: &egui::Painter,
     rect: Rect,
-    mode: ChartXAxisMode,
-    visible_seconds: u64,
-    visible_ticks: usize,
-) {
-    let caption = match mode {
-        ChartXAxisMode::ReceiveTime => {
-            format!("Receive time · fixed {} s window", visible_seconds.max(1))
+    entries: impl Iterator<Item = (BrokerId, Color32, String, Color32)>,
+    ui: Option<&egui::Ui>,
+) -> (Option<BrokerId>, f32) {
+    let mut clicked = None;
+    let mut cursor = rect.min + egui::vec2(10.0, STRIP_HEIGHT * 0.5);
+    let mut wrapped = false;
+    let mut hidden = 0;
+    for (id, color, label, text_color) in entries {
+        let galley = painter.layout_no_wrap(label, egui::FontId::monospace(11.0), text_color);
+        let width = galley.size().x + 12.0;
+        if cursor.x + width > rect.right() - 38.0 {
+            if wrapped || width > rect.width() - 48.0 {
+                hidden += 1;
+                continue;
+            }
+            cursor.x = rect.left() + 10.0;
+            cursor.y += STRIP_HEIGHT;
+            wrapped = true;
         }
-        ChartXAxisMode::TickCount => format!("Tick count · fixed {} updates", visible_ticks.max(1)),
-    };
-    painter.text(
-        Pos2::new(rect.left() + 6.0, rect.bottom() - 3.0),
-        egui::Align2::LEFT_BOTTOM,
-        caption,
-        egui::FontId::monospace(11.0),
-        crate::ui::style::TEXT_CAPTION,
-    );
+        if let Some(ui) = ui {
+            let hit =
+                Rect::from_min_size(cursor - egui::vec2(6.0, 9.0), egui::vec2(width + 6.0, 18.0));
+            let response = ui
+                .interact(
+                    hit,
+                    ui.make_persistent_id(("legend", id)),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("クリックで表示・非表示を切り替え（比較用に最低2社を表示）");
+            if response.hovered() {
+                painter.rect_filled(hit, 4.0, crate::ui::style::HIGH);
+            }
+            if response.clicked() {
+                clicked = Some(id);
+            }
+        }
+        painter.rect_filled(
+            Rect::from_center_size(cursor, egui::vec2(8.0, 8.0)),
+            2.5,
+            color,
+        );
+        painter.galley(
+            cursor + egui::vec2(9.0, -galley.size().y * 0.5),
+            galley,
+            text_color,
+        );
+        cursor.x += width + 12.0;
+    }
+    if hidden > 0 {
+        painter.text(
+            rect.right_top() + egui::vec2(-6.0, STRIP_HEIGHT * 0.5),
+            egui::Align2::RIGHT_CENTER,
+            format!("+{hidden}"),
+            egui::FontId::monospace(11.0),
+            crate::ui::style::MUTED,
+        );
+    }
+    let height = CHART_HEADER_HEIGHT + if wrapped { STRIP_HEIGHT } else { 0.0 };
+    (clicked, height)
+}
+
+#[test]
+fn legend_only_reserves_a_second_row_when_it_wraps() {
+    let ctx = egui::Context::default();
+    crate::ui::test_support::run_headless(&ctx, egui::RawInput::default(), |ui| {
+        let height = |width| {
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 180.0));
+            let entries =
+                (1..=3).map(|id| (id, Color32::RED, format!("Broker {id}"), Color32::WHITE));
+            draw_legend(ui.painter(), rect, entries, None).1
+        };
+        assert_eq!(height(800.0), CHART_HEADER_HEIGHT);
+        assert_eq!(height(160.0), CHART_HEADER_HEIGHT + STRIP_HEIGHT);
+    });
 }
 
 #[must_use]

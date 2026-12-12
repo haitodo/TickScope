@@ -1,10 +1,10 @@
 use egui::Color32;
 
 /// Broker Brand Identity Colors (RFC §87)
-pub const COLOR_OANDA: Color32 = Color32::from_rgb(0, 211, 126); // #00D37E (OANDA)
-pub const COLOR_AXIORY: Color32 = Color32::from_rgb(138, 41, 213); // #8A29D5 (Axiory)
-pub const COLOR_TRADEVIEW: Color32 = Color32::from_rgb(229, 57, 53); // #E53935 (Tradeview)
-pub const COLOR_JFX: Color32 = Color32::from_rgb(168, 201, 43); // #A8C92B (JFX)
+pub const COLOR_OANDA: Color32 = Color32::from_rgb(16, 185, 129); // #10B981 (OANDA)
+pub const COLOR_AXIORY: Color32 = Color32::from_rgb(168, 85, 247); // #A855F7 (Axiory)
+pub const COLOR_TRADEVIEW: Color32 = Color32::from_rgb(244, 63, 94); // #F43F5E (Tradeview)
+pub const COLOR_JFX: Color32 = Color32::from_rgb(245, 158, 11); // #F59E0B (JFX)
 pub const COLOR_DUKASCOPY: Color32 = Color32::from_rgb(59, 130, 246); // #3B82F6 (Dukascopy)
 
 // ---------------------------------------------------------------------------
@@ -14,17 +14,6 @@ pub const COLOR_DUKASCOPY: Color32 = Color32::from_rgb(59, 130, 246); // #3B82F6
 // reviewable in one place. Several entries look similar to `style::WARNING` or
 // to each other; they are intentionally distinct values.
 // ---------------------------------------------------------------------------
-
-/// Difference / mid-diff chart headings and labels.
-pub const DIFF_HEADER: Color32 = Color32::from_rgb(255, 190, 80);
-/// Lead-lag chart heading.
-pub const CHART_TITLE: Color32 = Color32::from_rgb(255, 215, 0);
-/// Move-breadth up / down series.
-pub const BREADTH_UP: Color32 = Color32::from_rgb(80, 200, 220);
-pub const BREADTH_DOWN: Color32 = Color32::from_rgb(255, 160, 80);
-/// Mid-dispersion outlier marker and its "large deviation" caption.
-pub const OUTLIER: Color32 = Color32::from_rgb(255, 100, 100);
-pub const LARGE_DEVIATION: Color32 = Color32::from_rgb(255, 140, 100);
 
 /// Trade overlay colours for the candlestick chart.
 pub const TRADE_ENTRY_BUY: Color32 = Color32::from_rgb(0, 220, 240);
@@ -61,11 +50,6 @@ pub struct ChartTheme {
     pub candle_down_a: Color32,
     pub candle_up_b: Color32,
     pub candle_down_b: Color32,
-    pub diff_line: Color32,
-    pub bid_diff_line: Color32,
-    pub ask_diff_line: Color32,
-    pub spread_diff_line: Color32,
-    pub zero_line: Color32,
     /// Per-broker distinguishing colors for Realtime Quote Path chart (RFC §87: no green=buy/red=sell)
     pub broker_colors: [Color32; 8],
     /// Consensus / Broker Median line color
@@ -82,19 +66,14 @@ impl Default for ChartTheme {
             candle_down_a: dim_candle_color(COLOR_JFX),
             candle_up_b: COLOR_OANDA,
             candle_down_b: dim_candle_color(COLOR_OANDA),
-            diff_line: crate::ui::style::WARNING, // Gold for mid diff
-            bid_diff_line: Color32::from_rgb(0, 191, 255), // Deep Sky Blue for bid diff
-            ask_diff_line: Color32::from_rgb(255, 105, 180), // Hot Pink for ask diff
-            spread_diff_line: Color32::from_rgb(175, 125, 255), // Light Purple for spread diff
-            zero_line: Color32::from_rgba_unmultiplied(255, 255, 255, 72),
             // Default broker colors corresponding to default.toml brokers
             // (0: Axiory, 1: JFX, 2: Dukascopy, 3: Tradeview, 4: OANDA)
             broker_colors: [
-                COLOR_AXIORY,                     // #8A29D5 Axiory
-                COLOR_JFX,                        // #A8C92B JFX
+                COLOR_AXIORY,                     // #A855F7 Axiory
+                COLOR_JFX,                        // #F59E0B JFX
                 COLOR_DUKASCOPY,                  // #3B82F6 Dukascopy
-                COLOR_TRADEVIEW,                  // #E53935 Tradeview
-                COLOR_OANDA,                      // #00D37E OANDA
+                COLOR_TRADEVIEW,                  // #F43F5E Tradeview
+                COLOR_OANDA,                      // #10B981 OANDA
                 Color32::from_rgb(255, 130, 170), // Pink
                 Color32::from_rgb(255, 220, 80),  // Gold
                 Color32::from_rgb(200, 200, 200), // Silver

@@ -3,7 +3,6 @@
 //! `TickScope` application main entry point.
 //! Multi-broker FX real-time tick comparison and candlestick chart visualization.
 
-use eframe::egui;
 use std::env;
 use tick_scope::cli::CliArgs;
 use tick_scope::config::load_startup_config;
@@ -179,30 +178,8 @@ fn main() -> eframe::Result<()> {
         app
     };
 
-    // Use saved logical inner size directly.  winit (Per-Monitor DPI V2
-    // on Windows) automatically scales the physical pixel count to preserve
-    // the same visual (inch) size on any monitor, so no manual DPI
-    // adjustment is needed at startup.
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title("TickScope - Multi-Broker Real-time FX Tick Scope")
-        .with_inner_size(ui_state.window.inner_size)
-        .with_min_inner_size([800.0, 500.0])
-        .with_maximized(ui_state.window.maximized);
-
-    if let Some(icon) = tick_scope::ui::load_app_icon() {
-        viewport = viewport.with_icon(icon);
-    }
-
-    if let Some(pos) = tick_scope::ui::dpi::startup_logical_position(&ui_state.window) {
-        viewport = viewport.with_position(egui::pos2(pos[0], pos[1]));
-    }
-
-    if ui_state.always_on_top {
-        viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnTop);
-    }
-
     let native_options = eframe::NativeOptions {
-        viewport,
+        viewport: tick_scope::ui::dashboard_viewport(&ui_state, false),
         ..Default::default()
     };
 
