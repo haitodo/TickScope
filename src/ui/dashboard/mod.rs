@@ -979,8 +979,7 @@ impl DashboardApp {
                         if ui
                             .button(
                                 RichText::new("■ 終了する")
-                                    .color(crate::ui::style::STATUS_ALERT)
-                                    .font(fonts::emphasis()),
+                                    .color(crate::ui::style::STATUS_ALERT),
                             )
                             .clicked()
                         {

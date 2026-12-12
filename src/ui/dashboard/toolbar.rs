@@ -64,7 +64,7 @@ pub fn top(app: &mut DashboardApp, ui: &mut Ui, snapshot: &UiSnapshot) {
                 for broker in &snapshot.broker_overviews {
                     let selected = source == broker.broker_id;
                     if ui
-                        .selectable_label(selected, fonts::button(&broker.name, selected))
+                        .selectable_label(selected, RichText::new(&broker.name).font(fonts::LEGEND))
                         .clicked()
                     {
                         app.set_candle_price_line_broker(Some(broker.broker_id));
@@ -192,7 +192,7 @@ fn bar_width(ui: &mut Ui, current: f32, widths: &[f32]) -> Option<f32> {
             for &width in widths {
                 let selected = (current - width).abs() < 1e-4;
                 if ui
-                    .selectable_label(selected, fonts::button(format!("{width} px"), selected))
+                    .selectable_label(selected, format!("{width} px"))
                     .clicked()
                 {
                     result = Some(width);
@@ -216,20 +216,14 @@ fn scale_control(ui: &mut Ui, app: &mut DashboardApp) {
         .show_ui(ui, |ui| {
             ui.weak("値幅");
             let auto = app.candle_price_scale == CandlePriceScaleMode::Auto;
-            if ui
-                .selectable_label(auto, fonts::button("自動", auto))
-                .clicked()
-            {
+            if ui.selectable_label(auto, "自動").clicked() {
                 app.set_candle_price_scale(CandlePriceScaleMode::Auto);
                 ui.close();
             }
             for pips in VALID_CANDLE_FIXED_PIPS {
                 let mode = CandlePriceScaleMode::Fixed(pips);
                 let selected = app.candle_price_scale == mode;
-                if ui
-                    .selectable_label(selected, fonts::button(mode.label(), selected))
-                    .clicked()
-                {
+                if ui.selectable_label(selected, mode.label()).clicked() {
                     app.set_candle_price_scale(mode);
                     ui.close();
                 }
@@ -242,10 +236,7 @@ fn scale_control(ui: &mut Ui, app: &mut DashboardApp) {
                     (CandleFollowCriteria::MarginEdge, "余白の端"),
                 ] {
                     let selected = app.candle_follow_criteria == mode;
-                    if ui
-                        .selectable_label(selected, fonts::button(label, selected))
-                        .clicked()
-                    {
+                    if ui.selectable_label(selected, label).clicked() {
                         app.set_candle_follow_criteria(mode);
                         ui.close();
                     }

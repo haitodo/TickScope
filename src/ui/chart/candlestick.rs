@@ -1513,7 +1513,7 @@ fn show_trade_tooltip(
         trade.side.as_str()
     };
 
-    ui.label(egui::RichText::new(format!("{}  #{}", symbol, trade.ticket)).font(fonts::emphasis()));
+    ui.label(format!("{}  #{}", symbol, trade.ticket));
     ui.label(format!("{}  {:.2} lot", side, trade.volume));
     ui.separator();
     ui.label(format!(

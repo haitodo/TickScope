@@ -65,11 +65,9 @@ pub fn render_top_header(app: &mut DashboardApp, ui: &mut egui::Ui, snapshot: &U
                     }
                     if app.trade_store.is_some() {
                         ui.add_enabled_ui(app.show_trade_overlay, |ui| {
-                            let label = fonts::button("決済履歴", app.show_trade_history);
-                            ui.toggle_value(&mut app.show_trade_history, label);
+                            ui.toggle_value(&mut app.show_trade_history, "決済履歴");
                         });
-                        let label = fonts::button("取引表示", app.show_trade_overlay);
-                        ui.toggle_value(&mut app.show_trade_overlay, label)
+                        ui.toggle_value(&mut app.show_trade_overlay, "取引表示")
                             .on_hover_text("ローソク足に取引を表示  [V]");
                     }
                     if !app.is_replay {
@@ -123,7 +121,7 @@ fn broker_pill(
     let dot = egui::Atom::paint(vec2(8.0, 8.0), move |ui, args| {
         ui.painter().circle_filled(args.rect.center(), 4.0, color);
     });
-    let label = fonts::button(format!("{visible}/{total}  ブローカー{status}"), open);
+    let label = format!("{visible}/{total}  ブローカー{status}");
     let pill = ui.add(
         egui::Button::new((dot, label, disclosure(open)))
             .corner_radius(11)
@@ -164,13 +162,13 @@ fn mt5_actions(app: &mut DashboardApp, ui: &mut egui::Ui) {
     let launch_btn = ui.add_enabled(
         stopped_count > 0,
         egui::Button::new(
-            RichText::new(format!("未起動の端末を起動  ({stopped_count})"))
-                .color(if stopped_count > 0 {
+            RichText::new(format!("未起動の端末を起動  ({stopped_count})")).color(
+                if stopped_count > 0 {
                     crate::ui::style::INFO
                 } else {
                     crate::ui::style::TEXT_DISABLED
-                })
-                .font(fonts::emphasis()),
+                },
+            ),
         ),
     );
     let mt5_minimized = app.mt5_minimized;
@@ -222,13 +220,13 @@ fn mt5_actions(app: &mut DashboardApp, ui: &mut egui::Ui) {
     let stop_btn = ui.add_enabled(
         running_count > 0,
         egui::Button::new(
-            RichText::new(format!("起動中の端末を終了  ({running_count})"))
-                .color(if running_count > 0 {
+            RichText::new(format!("起動中の端末を終了  ({running_count})")).color(
+                if running_count > 0 {
                     crate::ui::style::STATUS_ALERT_SOFT
                 } else {
                     crate::ui::style::TEXT_DISABLED
-                })
-                .font(fonts::emphasis()),
+                },
+            ),
         ),
     );
     if stop_btn

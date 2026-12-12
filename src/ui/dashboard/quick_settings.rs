@@ -239,7 +239,7 @@ fn card(ui: &mut Ui, icon: Icon, title: &str, wide: bool, content: impl FnOnce(&
             ui.spacing_mut().item_spacing = vec2(7.0, 6.0);
             ui.horizontal(|ui| {
                 glyph(ui, icon);
-                ui.label(RichText::new(title).font(fonts::heading()));
+                ui.label(title);
             });
             ui.separator();
             content(ui);
@@ -300,11 +300,6 @@ fn check_mark(ui: &Ui, center: egui::Pos2, checked: bool) {
             Stroke::new(1.6, style::CANVAS),
         );
     }
-}
-
-fn choice<T: PartialEq>(ui: &mut Ui, current: &mut T, value: T, label: impl Into<String>) {
-    let label = fonts::button(label, *current == value);
-    ui.selectable_value(current, value, label);
 }
 
 fn display_settings(
@@ -399,14 +394,8 @@ fn display_settings(
         filter.item(ui, "時刻 日本時間 MT5 サーバー時間 JST", |ui| {
             ui.horizontal(|ui| {
                 ui.label("時刻");
-                choice(
-                    ui,
-                    &mut state.chart_timezone,
-                    ChartTimeZone::Jst,
-                    "日本時間",
-                );
-                choice(
-                    ui,
+                ui.selectable_value(&mut state.chart_timezone, ChartTimeZone::Jst, "日本時間");
+                ui.selectable_value(
                     &mut state.chart_timezone,
                     ChartTimeZone::Server,
                     "MT5 サーバー時間",
@@ -415,7 +404,7 @@ fn display_settings(
         });
     }
     ui.separator();
-    ui.label(RichText::new("ウィンドウ").font(fonts::emphasis()));
+    ui.label("ウィンドウ");
     filter.item(ui, "ウィンドウ 常に最前面に表示", |ui| {
         check_row(ui, "常に最前面に表示", &mut state.always_on_top);
     });
@@ -564,10 +553,9 @@ fn terminal_settings(
                     .truncate()
                     .selected_text(broker_text)
                     .show_ui(ui, |ui| {
-                        choice(ui, &mut state.mt5_non_minimized_broker, None, "指定なし");
+                        ui.selectable_value(&mut state.mt5_non_minimized_broker, None, "指定なし");
                         for b in &app.broker_configs {
-                            choice(
-                                ui,
+                            ui.selectable_value(
                                 &mut state.mt5_non_minimized_broker,
                                 Some(b.id),
                                 format!("{} (ID: {})", b.name, b.id),
@@ -601,22 +589,19 @@ fn terminal_settings(
                     .truncate()
                     .selected_text(&selected_monitor)
                     .show_ui(ui, |ui| {
-                        choice(
-                            ui,
+                        ui.selectable_value(
                             &mut state.mt5_display_monitor,
                             Mt5DisplayMonitor::Primary,
                             "メインディスプレイ (固定)",
                         );
                         for (index, m) in monitors.iter().enumerate() {
-                            choice(
-                                ui,
+                            ui.selectable_value(
                                 &mut state.mt5_display_monitor,
                                 Mt5DisplayMonitor::Device(m.device_name.clone()),
                                 format_monitor_label(index, m, monitors),
                             );
                         }
-                        choice(
-                            ui,
+                        ui.selectable_value(
                             &mut state.mt5_display_monitor,
                             Mt5DisplayMonitor::Auto,
                             "自動 (MT5の前回位置)",

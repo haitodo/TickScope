@@ -280,14 +280,14 @@ pub fn render_broker_overview(app: &mut DashboardApp, ui: &mut egui::Ui, snapsho
                             cell(ui, widths[2], |ui| {
                                 if !visible { ui.disable(); }
                                 if ui
-                                    .selectable_label(app.selected_broker_a == id, fonts::button("A", app.selected_broker_a == id))
+                                    .selectable_label(app.selected_broker_a == id, "A")
                                     .on_hover_text("Tick Candle で表示し、Quote Path で強調")
                                     .clicked()
                                 {
                                     app.set_broker_a(id);
                                 }
                                 if ui
-                                    .selectable_label(app.selected_broker_b == id, fonts::button("B", app.selected_broker_b == id))
+                                    .selectable_label(app.selected_broker_b == id, "B")
                                     .on_hover_text("Quote Path で強調")
                                     .clicked()
                                 {
