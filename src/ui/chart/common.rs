@@ -11,6 +11,13 @@ pub const CHART_HEADER_HEIGHT: f32 = STRIP_HEIGHT + 8.0;
 pub const CHART_FOOTER_HEIGHT: f32 = 18.0;
 pub const PRICE_AXIS_WIDTH: f32 = 88.0;
 
+/// Crosshairs are painted manually, so respect the same layer as chart widgets.
+pub(crate) fn chart_hover_pos(ui: &egui::Ui, rect: Rect) -> Option<Pos2> {
+    ui.ctx()
+        .pointer_hover_pos()
+        .filter(|_| ui.rect_contains_pointer(rect))
+}
+
 #[must_use]
 pub fn chart_plot_rect(rect: Rect, header_height: f32) -> Rect {
     let left = rect.left() + 2.0;

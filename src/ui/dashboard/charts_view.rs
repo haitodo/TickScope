@@ -3,9 +3,9 @@
 use super::{quick_settings, toolbar, DashboardApp};
 use crate::core::models::UiSnapshot;
 use crate::ui::chart::{
-    chart_plot_rect, draw_chart_clock_badge, draw_realtime_quote_path_chart_with_visibility,
-    draw_tick_candle_view, paint_candlesticks, resolve_chart_offset_ms, BottomMetric,
-    CHART_HEADER_HEIGHT,
+    chart_hover_pos, chart_plot_rect, draw_chart_clock_badge,
+    draw_realtime_quote_path_chart_with_visibility, draw_tick_candle_view, paint_candlesticks,
+    resolve_chart_offset_ms, BottomMetric, CHART_HEADER_HEIGHT,
 };
 use crate::ui::settings::{default_chart_split, CandlePriceMode};
 use crate::ui::shared::broker_name;
@@ -244,7 +244,7 @@ pub fn render_charts_view(app: &mut DashboardApp, ui: &mut Ui, snapshot: &UiSnap
                         .get(&source)
                         .map(Vec::as_slice)
                         .unwrap_or_default();
-                    let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+                    let pointer_pos = chart_hover_pos(ui, bottom_rect);
                     let (offset_ms, _) = resolve_chart_offset_ms(
                         app.chart_timezone,
                         app.is_replay,

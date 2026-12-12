@@ -896,8 +896,8 @@ impl DashboardApp {
             }
         }
         self.handle_hotkeys(&ctx, &snapshot);
-        header::render_top_header(self, ui, &snapshot);
-        broker_overview::render_broker_overview(self, ui, &snapshot);
+        let broker_toggle = header::render_top_header(self, ui, &snapshot);
+        broker_overview::render_broker_overview(self, ui, &snapshot, broker_toggle);
         charts_view::render_charts_view(self, ui, &snapshot);
 
         // Check if any interactive UI settings changed during this frame

@@ -610,6 +610,18 @@ mod dashboard_controls {
         frame(app, ctx, vec![])
     }
 
+    fn broker_toggle(out: &FullOutput) -> Pos2 {
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text().contains("3/3  ブローカー") => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .expect("broker toggle")
+    }
+
     #[test]
     fn compact_header_omits_the_symbol_and_keeps_the_panel_buttons_active() {
         let mut app = dashboard();
@@ -618,22 +630,91 @@ mod dashboard_controls {
         let out = frame(&mut app, &ctx, vec![]);
         assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
             Shape::Text(t) if t.galley.text().contains("USDJPY") && t.pos.y < 32.0)));
-        let broker = out
-            .shapes
-            .iter()
-            .find_map(|s| match &s.shape {
-                Shape::Text(t) if t.galley.text().contains("3/3  ブローカー") => {
-                    Some(t.pos + t.galley.size() * 0.5)
-                }
-                _ => None,
-            })
-            .unwrap();
+        let broker = broker_toggle(&out);
         let settings = text_position(&out, "設定");
         assert!(broker.y < 32.0 && settings.y < 32.0);
         click(&mut app, &ctx, broker);
         assert!(app.show_broker_overview());
         click(&mut app, &ctx, settings);
         assert!(app.show_quick_settings());
+        assert!(!app.show_broker_overview());
+    }
+
+    #[test]
+    fn broker_popup_preserves_chart_layout_and_closes_on_outside_click() {
+        for replay in [false, true] {
+            let mut app = dashboard().with_is_replay(replay);
+            let ctx = Context::default();
+            frame(&mut app, &ctx, vec![]);
+            let before = frame(&mut app, &ctx, vec![]);
+            let chart_positions = |out: &FullOutput| {
+                ["ローソク足", "Broker1 [1]", "Tick Candle"].map(|label| text_position(out, label))
+            };
+            let positions = chart_positions(&before);
+            let toggle = broker_toggle(&before);
+            click(&mut app, &ctx, toggle);
+            let open = frame(&mut app, &ctx, vec![]);
+            assert_eq!(positions, chart_positions(&open));
+            let covered_legend = text_position(&before, "Broker3 [3]");
+            assert_eq!(
+                ctx.layer_id_at(covered_legend).unwrap().order,
+                egui::Order::Foreground
+            );
+            click(&mut app, &ctx, covered_legend);
+            assert!(app.is_broker_visible(3));
+            let third_a = egui::pos2(
+                text_position(&open, "A").x,
+                text_position(&open, "Broker3").y,
+            );
+            click(&mut app, &ctx, third_a);
+            assert_eq!(app.selected_pair(), (3, 2));
+            assert!(app.show_broker_overview());
+
+            let outside = egui::pos2(550.0, 650.0);
+            frame(&mut app, &ctx, vec![Event::PointerMoved(outside)]);
+            assert!(app.show_broker_overview());
+            click(&mut app, &ctx, outside);
+            assert!(!app.show_broker_overview());
+            assert_eq!(app.selected_pair(), (3, 2));
+            let closed = frame(&mut app, &ctx, vec![]);
+            assert_eq!(positions, chart_positions(&closed));
+            click(&mut app, &ctx, toggle);
+            assert!(app.show_broker_overview());
+            click(&mut app, &ctx, toggle);
+            assert!(!app.show_broker_overview());
+        }
+    }
+
+    #[test]
+    fn broker_popup_stays_open_for_its_actions_menu() {
+        let mut app = dashboard();
+        let ctx = Context::default();
+        frame(&mut app, &ctx, vec![]);
+        let out = frame(&mut app, &ctx, vec![]);
+        click(&mut app, &ctx, text_position(&out, "Broker3 [3]"));
+        assert!(!app.is_broker_visible(3));
+        click(&mut app, &ctx, text_position(&out, "MT5"));
+        let mt5 = frame(&mut app, &ctx, vec![]);
+        click(&mut app, &ctx, text_position(&mt5, "ブローカー一覧で変更"));
+        let list = frame(&mut app, &ctx, vec![]);
+        click(&mut app, &ctx, text_position(&list, "操作"));
+        let menu = frame(&mut app, &ctx, vec![]);
+        click(&mut app, &ctx, text_position(&menu, "すべての業者を表示"));
+        assert!(app.is_broker_visible(3));
+        assert!(app.show_broker_overview());
+        for (key, open) in [(Key::Escape, false), (Key::B, true), (Key::B, false)] {
+            let events = [true, false]
+                .map(|pressed| Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Default::default(),
+                })
+                .to_vec();
+            frame(&mut app, &ctx, events);
+            assert_eq!(app.show_broker_overview(), open);
+        }
     }
 
     #[test]

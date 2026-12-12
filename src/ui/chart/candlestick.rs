@@ -290,7 +290,9 @@ pub(crate) fn paint_candlesticks(
     let (clicked, header_height) =
         super::common::draw_legend(painter, legend, entries, ui.as_deref());
     let plot_rect = chart_plot_rect(rect, header_height);
-    let pointer_pos = ui.as_ref().and_then(|u| u.input(|i| i.pointer.hover_pos()));
+    let pointer_pos = ui
+        .as_deref()
+        .and_then(|ui| super::common::chart_hover_pos(ui, plot_rect));
     let target_broker_id = selected_broker
         .or_else(|| broker_ids.first().copied())
         .unwrap_or(1);

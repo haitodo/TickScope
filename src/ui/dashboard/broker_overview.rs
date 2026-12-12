@@ -94,22 +94,51 @@ fn quote_age(age_ms: u64) -> String {
     }
 }
 
-pub fn render_broker_overview(app: &mut DashboardApp, ui: &mut egui::Ui, snapshot: &UiSnapshot) {
+pub fn render_broker_overview(
+    app: &mut DashboardApp,
+    ui: &egui::Ui,
+    snapshot: &UiSnapshot,
+    toggle: egui::Rect,
+) {
     if !app.show_broker_overview {
+        return;
+    }
+    if app.show_quick_settings {
+        app.set_show_broker_overview(false);
         return;
     }
 
     let ctx = ui.ctx().clone();
-    egui::Panel::top("brokers_overview").show(ui, |ui| {
+    let bounds = ui.available_rect_before_wrap().shrink(GAP);
+    let max_width = if app.is_replay { 820.0 } else { 960.0 };
+    let width = bounds.width().min(max_width);
+    let x = toggle.left().min(bounds.right() - width).max(bounds.left());
+    let id = ui.make_persistent_id("brokers_overview");
+    // The click that opens the list (including from the MT5 menu) is outside it.
+    let was_open = ctx.read_response(id).is_some();
+    let area = egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        .fixed_pos(egui::pos2(x, bounds.top()))
+        .constrain_to(bounds)
+        .default_width(width);
+    let frame = egui::Frame::popup(ui.style())
+        .inner_margin(8)
+        .stroke(egui::Stroke::new(1.0, style::HOVER));
+
+    // Menus have their own foreground layer and can extend beyond the list.
+    let mut over_menu = false;
+    let contents = |ui: &mut egui::Ui| {
         style::compact_controls(ui, 7.0);
         ui.spacing_mut().item_spacing.y = 3.0;
         ui.horizontal(|ui| {
             ui.label(RichText::new("ブローカー").font(fonts::emphasis()));
-            ui.label(
-                RichText::new("A は Tick Candle の表示元  /  A・B は Quote Path で強調")
-                    .small()
-                    .color(style::MUTED),
-            );
+            if ui.available_width() >= 440.0 {
+                ui.label(
+                    RichText::new("A は Tick Candle の表示元  /  A・B は Quote Path で強調")
+                        .small()
+                        .color(style::MUTED),
+                );
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .small_button("閉じる")
@@ -119,6 +148,7 @@ pub fn render_broker_overview(app: &mut DashboardApp, ui: &mut egui::Ui, snapsho
                     app.set_show_broker_overview(false);
                 }
                 ui.menu_button("操作", |ui| {
+                    over_menu |= ui.rect_contains_pointer(ui.clip_rect());
                     if ui.button("順序を初期設定に戻す").clicked() {
                         app.reset_broker_order(&snapshot.broker_overviews);
                         ui.close();
@@ -127,7 +157,9 @@ pub fn render_broker_overview(app: &mut DashboardApp, ui: &mut egui::Ui, snapsho
                         app.show_all_brokers();
                         ui.close();
                     }
-                    if app.is_replay { return; }
+                    if app.is_replay {
+                        return;
+                    }
                     ui.separator();
                     if ui.button("すべてをMT5一括操作の対象にする").clicked() {
                         let ids: Vec<_> = snapshot
@@ -153,12 +185,8 @@ pub fn render_broker_overview(app: &mut DashboardApp, ui: &mut egui::Ui, snapsho
         let table_width = widths[..columns].iter().sum::<f32>() + GAP * (columns - 1) as f32;
         let mut movement = None;
 
-        let row_count = ids.len().max(1);
-        let content_height = ROW_HEIGHT + (row_count as f32) * (ROW_HEIGHT + 2.0) + 12.0;
-        let viewport_h = ctx.content_rect().height();
-        // Reserve both chart toolbars and readable price axes on small screens.
-        let max_allowed = (viewport_h - 365.0).clamp(100.0, 480.0);
-        let scroll_max_height = content_height.min(max_allowed);
+        // Leave part of the chart exposed even for a long broker list.
+        let scroll_max_height = (bounds.height() * 0.6).min(480.0);
 
         egui::ScrollArea::both()
             .id_salt("broker_overview_scroll")
@@ -201,9 +229,7 @@ pub fn render_broker_overview(app: &mut DashboardApp, ui: &mut egui::Ui, snapsho
                         ui.cursor().min,
                         egui::vec2(table_width, ROW_HEIGHT),
                     );
-                    let is_hovered = ctx
-                        .pointer_hover_pos()
-                        .is_some_and(|p| row_rect.contains(p));
+                    let is_hovered = ui.rect_contains_pointer(row_rect);
                     let bg_color = if is_hovered {
                         crate::ui::style::row_hover()
                     } else if index % 2 == 0 {
@@ -384,6 +410,7 @@ pub fn render_broker_overview(app: &mut DashboardApp, ui: &mut egui::Ui, snapsho
                                 ui.menu_button(
                                     (RichText::new(label).color(color), disclosure(false)),
                                     |ui| {
+                                        over_menu |= ui.rect_contains_pointer(ui.clip_rect());
                                         let normal = app.mt5_non_minimized_broker == Some(id);
                                         ui.label(RichText::new(&b.name).font(fonts::LEGEND));
                                         ui.label(if normal {
@@ -468,7 +495,14 @@ pub fn render_broker_overview(app: &mut DashboardApp, ui: &mut egui::Ui, snapsho
             app.move_broker_order(source, target, after);
             ctx.request_repaint();
         }
+    };
+    let popup = area.show(&ctx, |ui| {
+        ui.set_width(width);
+        frame.show(ui, contents);
     });
+    if was_open && !over_menu && popup.response.clicked_elsewhere() {
+        app.set_show_broker_overview(false);
+    }
 }
 
 #[cfg(test)]
@@ -476,6 +510,17 @@ mod layout_tests {
     use super::*;
     use crate::core::types::{MonoNs, Quote, TickId};
     use crate::ui::test_support::{headless_app, run_headless};
+
+    fn render_list(app: &mut DashboardApp, ui: &egui::Ui, snapshot: &UiSnapshot) -> egui::Rect {
+        let available = ui.available_rect_before_wrap();
+        let toggle = egui::Rect::from_pos(egui::pos2(100.0, 0.0));
+        render_broker_overview(app, ui, snapshot, toggle);
+        assert_eq!(ui.available_rect_before_wrap(), available);
+        let id = ui.make_persistent_id("brokers_overview");
+        let popup = ui.memory(|memory| memory.area_rect(id)).unwrap();
+        assert!(available.contains_rect(popup));
+        popup
+    }
 
     #[test]
     fn default_window_columns_stay_inside_viewport_across_feed_changes() {
@@ -507,7 +552,7 @@ mod layout_tests {
             is_valid: true,
         });
         snapshot.broker_overviews.push(broker);
-        // egui measures a newly opened panel before painting its full contents.
+        // egui measures a newly opened area before painting its full contents.
         for _ in 0..2 {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -517,7 +562,7 @@ mod layout_tests {
                 ..Default::default()
             };
             let _ = run_headless(&ctx, input, |ui| {
-                render_broker_overview(&mut app, ui, &snapshot);
+                render_list(&mut app, ui, &snapshot);
             });
         }
         let mut expected_positions = None;
@@ -539,7 +584,7 @@ mod layout_tests {
                     ..Default::default()
                 };
                 let output = run_headless(&ctx, input, |ui| {
-                    render_broker_overview(&mut app, ui, &snapshot);
+                    render_list(&mut app, ui, &snapshot);
                 });
                 let positions: Vec<_> = HEADERS
                     .iter()
@@ -646,10 +691,10 @@ mod layout_tests {
             ..Default::default()
         };
         let _ = run_headless(&ctx, input.clone(), |ui| {
-            render_broker_overview(&mut app, ui, &snapshot);
+            render_list(&mut app, ui, &snapshot);
         });
         let output = run_headless(&ctx, input, |ui| {
-            render_broker_overview(&mut app, ui, &snapshot);
+            render_list(&mut app, ui, &snapshot);
         });
 
         for shape in &output.shapes {
@@ -693,7 +738,7 @@ mod layout_tests {
     }
 
     #[test]
-    fn auto_fit_height_scales_with_broker_count() {
+    fn popup_fits_the_rows_and_leaves_chart_space_on_small_screens() {
         let measure_height = |count: usize| -> f32 {
             let mut app = headless_app().with_show_broker_overview(true);
             let ctx = egui::Context::default();
@@ -711,32 +756,17 @@ mod layout_tests {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(1100.0, 750.0),
+                    egui::vec2(800.0, 500.0),
                 )),
                 ..Default::default()
             };
-            // Run 3 frames so egui can measure and resize Panel
-            for _ in 0..3 {
+            let mut height = 0.0;
+            for _ in 0..2 {
                 let _ = run_headless(&ctx, input.clone(), |ui| {
-                    render_broker_overview(&mut app, ui, &snapshot);
+                    height = render_list(&mut app, ui, &snapshot).height();
                 });
             }
-            let output = run_headless(&ctx, input, |ui| {
-                render_broker_overview(&mut app, ui, &snapshot);
-            });
-            // Find the bottom panel separator line
-            output
-                .shapes
-                .iter()
-                .filter_map(|s| {
-                    if let egui::Shape::LineSegment { points, .. } = &s.shape {
-                        Some(points[0].y)
-                    } else {
-                        None
-                    }
-                })
-                .max_by(|a, b| a.partial_cmp(b).unwrap())
-                .unwrap_or(0.0)
+            height
         };
 
         let h2 = measure_height(2);
@@ -745,5 +775,6 @@ mod layout_tests {
             h8 > h2 + 100.0,
             "Overview height must scale with broker count: h2={h2}, h8={h8}"
         );
+        assert!(measure_height(50) < 400.0);
     }
 }

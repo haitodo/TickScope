@@ -7,7 +7,8 @@ use egui::{vec2, Rect, RichText, Stroke};
 
 const HEADER_HEIGHT: f32 = 32.0;
 
-pub fn render_top_header(app: &mut DashboardApp, ui: &mut egui::Ui, snapshot: &UiSnapshot) {
+/// Return the broker toggle's bounds so the list can follow it as the header changes.
+pub fn render_top_header(app: &mut DashboardApp, ui: &mut egui::Ui, snapshot: &UiSnapshot) -> Rect {
     egui::Panel::top("top_panel")
         .exact_size(HEADER_HEIGHT)
         .show_separator_line(false)
@@ -81,8 +82,10 @@ pub fn render_top_header(app: &mut DashboardApp, ui: &mut egui::Ui, snapshot: &U
                 crate::ui::title_bar::paint(ui.ctx(), bar, broker, actions_left);
             }
             #[cfg(not(windows))]
-            let _ = (broker, actions_left);
-        });
+            let _ = actions_left;
+            broker
+        })
+        .inner
 }
 
 fn broker_pill(
@@ -128,15 +131,14 @@ fn broker_pill(
             .selected(open),
     );
     let rect = pill.rect;
-    if pill
-        .on_hover_ui(|ui| {
+    if pill.clicked() {
+        app.set_show_broker_overview(!open);
+    } else if !open {
+        pill.on_hover_ui(|ui| {
             ui.label(format!("チャートに表示  {visible} / {total}社"));
             ui.label(format!("最新の価格を受信中  {live} / {total}社"));
             ui.label("一覧で表示・並び順・強調する業者を変更 [B]");
-        })
-        .clicked()
-    {
-        app.show_broker_overview = !app.show_broker_overview;
+        });
     }
     rect
 }
