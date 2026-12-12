@@ -117,15 +117,17 @@ impl ReplayCoordinator {
 
             while run_pub.load(Ordering::SeqCst) {
                 let frame_start = Instant::now();
-                let clk_sample = clk_pub.sample();
-                let now_utc = UtcMs(clk_sample.unix_ns.unwrap_or(0) / 1_000_000);
-
-                let proj = {
+                let (proj, now_utc, now_mono) = {
+                    // A seek replaces the clock and the engine together under this lock.
                     let eng = eng_pub.lock();
-                    eng.make_projection_at_with_analytics(now_utc, clk_sample.mono_ns, false)
+                    let sample = clk_pub.sample();
+                    let now_utc = UtcMs(sample.unix_ns.unwrap_or(0) / 1_000_000);
+                    let proj =
+                        eng.make_projection_at_with_analytics(now_utc, sample.mono_ns, false);
+                    (proj, now_utc, sample.mono_ns)
                 };
 
-                let snap = builder.build_owned(proj, now_utc, clk_sample.mono_ns, timeframe_ms);
+                let snap = builder.build_owned(proj, now_utc, now_mono, timeframe_ms);
                 ex_pub.publish(snap);
 
                 let elapsed = frame_start.elapsed();

@@ -44,6 +44,8 @@ pub struct BrokerParquetSource {
     pub root_dir: PathBuf,
     pub partitions: Vec<PartitionMeta>,
     pub current_partition_idx: Option<usize>,
+    /// Lower bound for automatic advancement after a gap or read error.
+    resume_partition_idx: usize,
     pub current_ticks: Arc<Vec<ReplayTick>>,
     pub cursor: usize,
     /// Physical network reception delay profile in milliseconds (Domestic: 15-30ms, Overseas: 120-220ms)
@@ -221,6 +223,7 @@ impl BrokerParquetSource {
             root_dir: root_dir.to_path_buf(),
             partitions,
             current_partition_idx: None,
+            resume_partition_idx: 0,
             current_ticks: Arc::new(Vec::new()),
             cursor: 0,
             receive_delay_ms: 0,
@@ -278,38 +281,28 @@ impl BrokerParquetSource {
             return Ok(false);
         }
 
-        if self.current_partition_idx == Some(idx) {
-            return Ok(true);
-        }
-
-        if let Some(cached) = self.partition_cache.get(&idx) {
+        if self.current_partition_idx != Some(idx) {
+            if let Some(cached) = self.partition_cache.get(&idx) {
+                self.current_ticks = cached.clone();
+            } else {
+                const MAX_CACHED_PARTITIONS: usize = 3;
+                self.evict_farthest_partition_if_full(idx, MAX_CACHED_PARTITIONS);
+                let meta = &self.partitions[idx];
+                self.current_ticks = Arc::new(self.read_ticks_for_partition(meta)?);
+                self.partition_cache.insert(idx, self.current_ticks.clone());
+                log::info!(
+                    "[BrokerParquetSource] Broker {} ({}) loaded {:04}-{:02}: {} ticks",
+                    self.broker_id,
+                    self.broker_name,
+                    meta.year,
+                    meta.month,
+                    self.current_ticks.len()
+                );
+            }
             self.current_partition_idx = Some(idx);
-            self.current_ticks = cached.clone();
             self.cursor = 0;
-            return Ok(true);
         }
-
-        const MAX_CACHED_PARTITIONS: usize = 3;
-        self.evict_farthest_partition_if_full(idx, MAX_CACHED_PARTITIONS);
-
-        let p_meta = &self.partitions[idx];
-        let ticks = self.read_ticks_for_partition(p_meta)?;
-        let arc_ticks = Arc::new(ticks);
-
-        self.partition_cache.insert(idx, arc_ticks.clone());
-        self.current_partition_idx = Some(idx);
-        self.current_ticks = arc_ticks;
-        self.cursor = 0;
-
-        log::info!(
-            "[BrokerParquetSource] Broker {} ({}) loaded {:04}-{:02}: {} ticks",
-            self.broker_id,
-            self.broker_name,
-            p_meta.year,
-            p_meta.month,
-            self.current_ticks.len()
-        );
-
+        self.resume_partition_idx = idx + 1;
         Ok(true)
     }
 
@@ -328,21 +321,16 @@ impl BrokerParquetSource {
 
     /// Automatically advance to the next chronological partition when the current partition is exhausted.
     pub fn try_advance_partition(&mut self) -> bool {
-        let next_idx = match self.current_partition_idx {
-            Some(i) => i + 1,
-            None => 0,
-        };
-        if next_idx < self.partitions.len() {
+        while self.resume_partition_idx < self.partitions.len() {
+            let next_idx = self.resume_partition_idx;
+            self.resume_partition_idx += 1;
             match self.load_partition_by_idx(next_idx) {
-                Ok(true) => {
-                    self.cursor = 0;
-                    true
-                }
-                _ => false,
+                Ok(true) if !self.current_ticks.is_empty() => return true,
+                Err(error) => log::warn!("Skipping unreadable replay partition: {error}"),
+                _ => {}
             }
-        } else {
-            false
         }
+        false
     }
 
     /// Ensure partition is loaded into memory cache.
@@ -362,7 +350,7 @@ impl BrokerParquetSource {
         Ok(true)
     }
 
-    /// Load the partition containing or nearest to the specified UTC millisecond timestamp.
+    /// Select the covering month, or leave the source empty until its next available month.
     /// # Errors
     ///
     /// Propagates the error from [`Self::load_partition`] when the covering partition cannot be read.
@@ -376,7 +364,16 @@ impl BrokerParquetSource {
             None => return Ok(false),
         };
 
-        self.load_partition(year, month)
+        let loaded = self.load_partition(year, month);
+        if !matches!(loaded, Ok(true)) {
+            self.current_partition_idx = None;
+            self.current_ticks = Arc::default();
+            self.cursor = 0;
+            self.resume_partition_idx = self
+                .partitions
+                .partition_point(|p| (p.year, p.month) <= (year, month));
+        }
+        loaded
     }
 
     /// Seek cursor to the specified UTC millisecond timestamp within the loaded partition.
@@ -388,7 +385,9 @@ impl BrokerParquetSource {
 
         // partition_point guarantees landing on the first tick with utc_ms >= target_utc_ms
         // even when multiple ticks share identical millisecond timestamps.
-        let idx = self.current_ticks.partition_point(|t| t.utc_ms < target_utc_ms);
+        let idx = self
+            .current_ticks
+            .partition_point(|t| t.utc_ms < target_utc_ms);
         self.cursor = idx.min(self.current_ticks.len());
     }
 
@@ -408,17 +407,10 @@ impl BrokerParquetSource {
     /// Return the current tick and advance the cursor by 1.
     /// If the cursor has reached the end of the partition, automatically transitions to the next partition.
     pub fn advance(&mut self) -> Option<ReplayTick> {
-        if self.cursor >= self.current_ticks.len() {
-            let _ = self.try_advance_partition();
-        }
-        if self.cursor < self.current_ticks.len() {
-            let mut t = self.current_ticks[self.cursor];
-            t.receive_delay_ms = self.receive_delay_ms;
-            self.cursor += 1;
-            Some(t)
-        } else {
-            None
-        }
+        let mut tick = *self.peek()?;
+        tick.receive_delay_ms = self.receive_delay_ms;
+        self.cursor += 1;
+        Some(tick)
     }
 
     /// Collect warm-up ticks in `[from_utc_ms, to_utc_ms]` from the loaded partition,
@@ -455,7 +447,11 @@ impl BrokerParquetSource {
 
         // Current partition ticks
         if !self.current_ticks.is_empty() {
-            result.extend_from_slice(slice_tick_range(&self.current_ticks, from_utc_ms, to_utc_ms));
+            result.extend_from_slice(slice_tick_range(
+                &self.current_ticks,
+                from_utc_ms,
+                to_utc_ms,
+            ));
         }
 
         for t in &mut result {
@@ -508,11 +504,7 @@ fn for_each_parquet_tick(
         )
     })?;
 
-    let total_rows = builder
-        .metadata()
-        .file_metadata()
-        .num_rows()
-        .max(0) as usize;
+    let total_rows = builder.metadata().file_metadata().num_rows().max(0) as usize;
     ticks_hint_out.reserve(total_rows);
 
     let file_schema = builder.schema();
@@ -679,6 +671,53 @@ fn read_parquet_ticks_pseudo_jfx(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_month_clears_previous_source_and_resumes_after_empty_months() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut source = BrokerParquetSource::new(1, "OANDA", "usdjpy", temp.path()).unwrap();
+        let time = |month| {
+            chrono::NaiveDate::from_ymd_opt(2025, month, 1)
+                .unwrap()
+                .and_hms_opt(0, 0, 0)
+                .unwrap()
+                .and_utc()
+                .timestamp_millis()
+        };
+        for (idx, month) in [1, 3, 4].into_iter().enumerate() {
+            source.partitions.push(PartitionMeta {
+                path: temp.path().join("data.parquet"),
+                year: 2025,
+                month,
+                is_synthetic_jfx: false,
+            });
+            let ticks = if month == 3 {
+                vec![]
+            } else {
+                vec![ReplayTick {
+                    broker_id: 1,
+                    utc_ms: time(month),
+                    mt5_ms: utc_to_mt5_ms(time(month)),
+                    bid: 150.0,
+                    ask: 150.002,
+                    receive_delay_ms: 0,
+                }]
+            };
+            source.partition_cache.insert(idx, Arc::new(ticks));
+        }
+        assert!(source.load_for_utc_ms(time(1)).unwrap());
+        assert!(!source.load_for_utc_ms(time(2)).unwrap());
+        assert!(source.current_ticks.is_empty());
+        assert_eq!(source.peek().unwrap().utc_ms, time(4));
+        assert_eq!(source.advance().unwrap().utc_ms, time(4));
+        assert!(source.advance().is_none());
+
+        // Seeking beyond all data must not restart at the first partition.
+        assert!(!source.load_for_utc_ms(time(5)).unwrap());
+        assert!(source.peek().is_none());
+        assert!(source.load_for_utc_ms(time(1)).unwrap());
+        assert_eq!(source.advance().unwrap().utc_ms, time(1));
+    }
 
     #[test]
     fn test_replay_tick_structure() {

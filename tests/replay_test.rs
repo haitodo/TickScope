@@ -380,6 +380,206 @@ fn test_merge_stream_receive_delay_ordering_and_seek() {
     assert_eq!(after_seek.utc_ms, 1000);
 }
 
+fn replay_tick(utc_ms: i64, bid: f64) -> ReplayTick {
+    ReplayTick {
+        broker_id: 1,
+        utc_ms,
+        mt5_ms: utc_to_mt5_ms(utc_ms),
+        bid,
+        ask: bid + 0.002,
+        receive_delay_ms: 0,
+    }
+}
+
+#[test]
+fn seek_consumes_every_tick_at_the_target_exactly_once() {
+    use tick_scope::replay::parquet_source::PartitionMeta;
+    use tick_scope::replay::{RebuildTarget, ReplayHandles, StateRebuilder};
+
+    let temp = TempDir::new().unwrap();
+    let run_id = RunId::new_random();
+    let target = 1_700_000_000_000;
+    let mut source = BrokerParquetSource::new(1, "OANDA", "usdjpy", temp.path())
+        .unwrap()
+        .with_receive_delay_ms(20);
+    source.partitions.push(PartitionMeta {
+        path: temp.path().join("data.parquet"),
+        year: 2023,
+        month: 11,
+        is_synthetic_jfx: false,
+    });
+    source.current_partition_idx = Some(0);
+    source.current_ticks = Arc::new(vec![
+        replay_tick(target - 21, 150.0),
+        replay_tick(target - 20, 151.0),
+        replay_tick(target - 20, 152.0),
+        replay_tick(target - 19, 153.0),
+    ]);
+    let stream = Arc::new(parking_lot::RwLock::new(MergeStream::new(vec![source])));
+    let engine = Arc::new(parking_lot::Mutex::new(TickEngine::new(make_test_config())));
+    let clock = VirtualClock::new(run_id, 0);
+    let tick_wake = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+    StateRebuilder::rebuild_at(
+        RebuildTarget {
+            target_utc_ms: target,
+            is_playing: false,
+            multiplier: 1.0,
+            session_id: 2,
+            run_id,
+        },
+        ReplayHandles {
+            clock: &clock,
+            engine: &engine,
+            merge_stream: &stream,
+            tick_wake: &tick_wake,
+        },
+    );
+    let projection = engine.lock().make_projection(UtcMs(target));
+    let broker = &projection.broker_overviews[0];
+    assert_eq!(broker.health.total_ticks_received, 3);
+    assert_eq!(broker.latest_quote.unwrap().bid, 152.0);
+    // Other brokers are quiet, so the final live frame drains only when the
+    // rebuild advances every watermark. It must not add a second chart point.
+    assert_eq!(projection.realtime_quote_points.len(), 2);
+    assert_eq!(stream.write().peek_utc_ms(), Some(target + 1));
+    assert!(stream.write().pop_up_to(target, 10).is_empty());
+}
+
+#[test]
+fn replay_history_respects_visible_ticks_and_does_not_redraw_old_ticks() {
+    let mut config = make_test_config();
+    config.display.visible_ticks = 3;
+    let mut engine = TickEngine::new(config);
+    let target = 1_700_000_000_000;
+    let ticks: Vec<_> = (0..10)
+        .map(|i| replay_tick(target - 10 + i, 150.0))
+        .collect();
+    engine.rebuild_quote_history_from_replay_ticks(&ticks, target);
+    assert_eq!(engine.realtime_quote_history.len(), 3);
+    assert_eq!(
+        engine.realtime_quote_history.back().unwrap().mono_ns,
+        MonoNs(target as u64 * 1_000_000)
+    );
+
+    let later = target + 600_000;
+    engine.rebuild_quote_history_from_replay_ticks(&ticks, later);
+    // Only the latest price anchor remains after a period with no ticks.
+    assert_eq!(engine.realtime_quote_history.len(), 1);
+    assert_eq!(
+        engine.realtime_quote_history[0].mono_ns,
+        MonoNs(later as u64 * 1_000_000)
+    );
+    engine.rebuild_quote_history_from_replay_ticks(&[], later);
+    assert!(engine.realtime_quote_history.is_empty());
+}
+
+#[test]
+fn replay_broker_becomes_live_when_data_resumes_after_a_gap() {
+    let mut engine = TickEngine::new(make_test_config());
+    engine.reset_state();
+    engine.on_ingress_item(IngressItem::End {
+        broker_id: 1,
+        generation: 1,
+        reason: "No partition".into(),
+    });
+    let tick = replay_tick(1_700_000_000_000, 150.0);
+    tick_scope::replay::PlaybackPump::dispatch_replay_ticks(
+        &mut engine,
+        &[tick],
+        2,
+        RunId::new_random(),
+        &mut Default::default(),
+    );
+    let projection = engine.make_projection(UtcMs(tick.utc_ms));
+    let broker = &projection.broker_overviews[0];
+    assert_eq!(broker.health.connection, ConnectionState::Connected);
+    assert_eq!(broker.health.data_freshness, FreshnessState::Live);
+    assert_eq!(projection.consensus.unwrap().fresh_count, 1);
+}
+
+#[test]
+fn replay_preserves_lead_lag_across_a_full_playback_buffer() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use tick_scope::replay::pump::{PlaybackPump, MIN_BATCH_SIZE};
+
+    let temp = TempDir::new().unwrap();
+    let start = 1_700_000_000_000;
+    let mut a = BrokerParquetSource::new(1, "OANDA", "usdjpy", temp.path()).unwrap();
+    let mut b = BrokerParquetSource::new(2, "Tradeview", "usdjpy", temp.path()).unwrap();
+    // A's move is the last tick in the first buffer. B follows 10ms later,
+    // while the virtual clock is already outside the 100ms matching window.
+    let mut ticks = vec![replay_tick(start, 150.0); MIN_BATCH_SIZE - 2];
+    ticks.push(replay_tick(start + 50, 150.01));
+    a.current_ticks = Arc::new(ticks);
+    b.current_ticks = Arc::new(vec![
+        ReplayTick {
+            broker_id: 2,
+            ..replay_tick(start, 150.0)
+        },
+        ReplayTick {
+            broker_id: 2,
+            ..replay_tick(start + 60, 150.01)
+        },
+    ]);
+
+    let mut engine = TickEngine::new(make_test_config());
+    engine.reset_state();
+    let engine = Arc::new(parking_lot::Mutex::new(engine));
+    let running = Arc::new(AtomicBool::new(true));
+    let run_id = RunId::new_random();
+    let now = start + 300;
+    let worker = PlaybackPump::spawn(
+        run_id,
+        VirtualClock::new(run_id, now),
+        engine.clone(),
+        Arc::new(parking_lot::RwLock::new(MergeStream::new(vec![a, b]))),
+        running.clone(),
+        Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new())),
+        Arc::new(AtomicU64::new(1)),
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let target = MonoNs(now as u64 * 1_000_000);
+    while engine.lock().current_watermark() < target && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    running.store(false, Ordering::SeqCst);
+    worker.join().unwrap();
+    let projection = engine.lock().make_projection(UtcMs(now));
+    assert_eq!(projection.watermark_ns, target);
+    let matched = projection
+        .active_pair_comparison
+        .unwrap()
+        .latest_match
+        .unwrap();
+    assert_eq!(matched.signed_delta_ns, 10_000_000);
+}
+
+#[test]
+fn replay_catch_up_with_quiet_brokers_respects_merge_budget() {
+    use tick_scope::replay::PlaybackPump;
+
+    let mut config = make_test_config();
+    config.ingress.max_frames_per_broker = 2;
+    let mut engine = TickEngine::new(config);
+    engine.reset_state();
+    let ticks: Vec<_> = (0..8)
+        .map(|i| replay_tick(1_700_000_000_000 + i, 150.0))
+        .collect();
+    PlaybackPump::dispatch_replay_ticks(
+        &mut engine,
+        &ticks,
+        1,
+        RunId::new_random(),
+        &mut Default::default(),
+    );
+    engine.advance_connected_watermarks(MonoNs(1_700_000_000_007_000_000));
+    let projection = engine.make_projection(UtcMs(1_700_000_000_007));
+    let broker = &projection.broker_overviews[0];
+    assert_eq!(broker.health.total_ticks_received, 8);
+    assert!(!broker.health.overload.engine);
+    assert!(projection.global_diagnostics.is_empty());
+}
+
 #[test]
 fn test_consecutive_batches_accepted_without_duplicate_drop() {
     let config = make_test_config();

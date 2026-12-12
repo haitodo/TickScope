@@ -28,7 +28,12 @@ impl SpreadTracker {
     }
 
     pub fn on_quote(&mut self, spread: f64, rx_mono: MonoNs) {
-        if spread <= 0.0 || spread.is_nan() {
+        self.record_spread(spread, Some(rx_mono));
+    }
+
+    /// Historical batches contribute to extrema but did not arrive as live market activity.
+    pub(crate) fn record_spread(&mut self, spread: f64, live_rx: Option<MonoNs>) {
+        if spread < 0.0 || !spread.is_finite() {
             return;
         }
 
@@ -41,7 +46,7 @@ impl SpreadTracker {
             Some(curr) => curr.max(spread),
             None => spread,
         });
-
+        let Some(rx_mono) = live_rx else { return };
         if self.recent_ticks.back().is_some_and(|&last| rx_mono < last) {
             let pos = self.recent_ticks.partition_point(|&t| t <= rx_mono);
             self.recent_ticks.insert(pos, rx_mono);

@@ -2,6 +2,7 @@
 //! Interleaves ticks across up to 5 brokers with nanosecond-level chronological ordering.
 
 use super::parquet_source::{BrokerParquetSource, ReplayTick};
+use crate::core::types::BrokerId;
 
 pub struct MergeStream {
     pub sources: Vec<BrokerParquetSource>,
@@ -20,10 +21,13 @@ impl MergeStream {
     ///
     /// Returns the first per-source error, which names the Parquet file that could not be read.
     pub fn load_for_utc_ms(&mut self, utc_ms: i64) -> Result<(), String> {
+        let mut first_error = None;
         for s in &mut self.sources {
-            let _ = s.load_for_utc_ms(utc_ms - s.receive_delay_ms)?;
+            if let Err(error) = s.load_for_utc_ms(utc_ms - s.receive_delay_ms) {
+                first_error.get_or_insert(error);
+            }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Seek all broker cursors to the given UTC millisecond timestamp, accounting for physical receive delays.
@@ -88,9 +92,7 @@ impl MergeStream {
         result: &mut Vec<ReplayTick>,
     ) {
         result.clear();
-        if result.capacity() < max_count {
-            result.reserve(max_count - result.capacity());
-        }
+        result.reserve(max_count);
         while result.len() < max_count {
             let mut best_idx = None;
             let mut best_key = (i64::MAX, u32::MAX);
@@ -122,14 +124,24 @@ impl MergeStream {
     /// Result is strictly sorted chronologically by `(effective_utc_ms, broker_id)`.
     pub fn get_warmup_ticks(&mut self, from_utc_ms: i64, to_utc_ms: i64) -> Vec<ReplayTick> {
         let mut merged = Vec::new();
-        for s in &mut self.sources {
-            let eff_from = from_utc_ms - s.receive_delay_ms;
-            let eff_to = to_utc_ms - s.receive_delay_ms;
-            let ticks = s.get_warmup_range(eff_from, eff_to);
+        for (_, ticks) in self.warmup_by_broker(from_utc_ms, to_utc_ms) {
             merged.extend(ticks);
         }
-        merged.sort_unstable_by_key(|t| (t.effective_utc_ms(), t.broker_id));
+        // Preserve the source order within one broker and millisecond, just as pop_next does.
+        merged.sort_by_key(|t| (t.effective_utc_ms(), t.broker_id));
         merged
+    }
+
+    pub(super) fn warmup_by_broker(
+        &mut self,
+        from_utc_ms: i64,
+        to_utc_ms: i64,
+    ) -> impl Iterator<Item = (BrokerId, Vec<ReplayTick>)> + '_ {
+        self.sources.iter_mut().map(move |s| {
+            let from = from_utc_ms - s.receive_delay_ms;
+            let to = to_utc_ms - s.receive_delay_ms;
+            (s.broker_id, s.get_warmup_range(from, to))
+        })
     }
 
     /// Return total broker sources in this merge stream.

@@ -17,8 +17,27 @@ struct ClockState {
     is_playing: bool,
     /// Playback speed multiplier (e.g. 1.0, 2.0, 5.0, 10.0).
     multiplier: f64,
-    /// Real-world Instant when the state was last updated or sampled.
+    /// Real-world instant of the last clock or playback change.
     last_real_instant: Instant,
+}
+
+impl ClockState {
+    fn time_at(&self, now: Instant) -> (i64, u64) {
+        if !self.is_playing {
+            return (self.virtual_utc_ms, self.virtual_mono_ns);
+        }
+        let elapsed = now.duration_since(self.last_real_instant);
+        let advance_ns = (elapsed.as_nanos() as f64 * self.multiplier) as u64;
+        let mono_ns = self.virtual_mono_ns.saturating_add(advance_ns);
+        ((mono_ns / 1_000_000) as i64, mono_ns)
+    }
+
+    /// Settle elapsed time using the previous playback speed before changing it.
+    fn settle(&mut self) {
+        let now = Instant::now();
+        (self.virtual_utc_ms, self.virtual_mono_ns) = self.time_at(now);
+        self.last_real_instant = now;
+    }
 }
 
 /// A high-precision virtual clock that simulates time progression for historical replay.
@@ -60,9 +79,7 @@ impl VirtualClock {
     pub fn set_playing(&self, playing: bool) {
         let mut state = self.state.write();
         if state.is_playing != playing {
-            if playing {
-                state.last_real_instant = Instant::now();
-            }
+            state.settle();
             state.is_playing = playing;
         }
     }
@@ -71,15 +88,7 @@ impl VirtualClock {
     pub fn set_multiplier(&self, multiplier: f64) {
         let mut state = self.state.write();
         if (state.multiplier - multiplier).abs() > 1e-6 {
-            // Apply elapsed before changing speed
-            if state.is_playing {
-                let now = Instant::now();
-                let elapsed = now.duration_since(state.last_real_instant);
-                let virtual_advance_ns = (elapsed.as_nanos() as f64 * state.multiplier) as u64;
-                state.virtual_mono_ns = state.virtual_mono_ns.saturating_add(virtual_advance_ns);
-                state.virtual_utc_ms = (state.virtual_mono_ns / 1_000_000) as i64;
-                state.last_real_instant = now;
-            }
+            state.settle();
             state.multiplier = multiplier.max(0.01);
         }
     }
@@ -87,7 +96,8 @@ impl VirtualClock {
     /// Smoothly advance virtual time to a target UTC millisecond timestamp.
     pub fn advance_to(&self, target_utc_ms: i64) {
         let mut state = self.state.write();
-        if target_utc_ms >= state.virtual_utc_ms {
+        state.settle();
+        if target_utc_ms > state.virtual_utc_ms {
             state.virtual_utc_ms = target_utc_ms;
             state.virtual_mono_ns = (target_utc_ms.max(0) as u64).saturating_mul(1_000_000);
             state.last_real_instant = Instant::now();
@@ -99,23 +109,8 @@ impl VirtualClock {
     /// Absorbs drift within the forward threshold (±5000ms), maintaining strict sync with `TickReplay`.
     pub fn sync_phase(&self, target_utc_ms: i64) {
         let mut state = self.state.write();
-        if !state.is_playing {
-            state.virtual_utc_ms = target_utc_ms;
-            state.virtual_mono_ns = (target_utc_ms.max(0) as u64).saturating_mul(1_000_000);
-            state.last_real_instant = Instant::now();
-            return;
-        }
-
-        // Apply elapsed real time first to evaluate true drift at this moment
-        let now = Instant::now();
-        let elapsed = now.duration_since(state.last_real_instant);
-        let advance_ns = (elapsed.as_nanos() as f64 * state.multiplier) as u64;
-        state.virtual_mono_ns = state.virtual_mono_ns.saturating_add(advance_ns);
-        state.virtual_utc_ms = (state.virtual_mono_ns / 1_000_000) as i64;
-        state.last_real_instant = now;
-
-        let drift_ms = target_utc_ms - state.virtual_utc_ms;
-        if drift_ms.abs() <= 5000 {
+        state.settle();
+        if !state.is_playing || target_utc_ms.abs_diff(state.virtual_utc_ms) <= 5000 {
             state.virtual_utc_ms = target_utc_ms;
             state.virtual_mono_ns = (target_utc_ms.max(0) as u64).saturating_mul(1_000_000);
         }
@@ -124,14 +119,7 @@ impl VirtualClock {
     /// Get current virtual UTC millisecond timestamp.
     #[must_use]
     pub fn current_utc_ms(&self) -> i64 {
-        let state = self.state.read();
-        if state.is_playing {
-            let elapsed = state.last_real_instant.elapsed();
-            let advance_ms = (elapsed.as_secs_f64() * 1000.0 * state.multiplier) as i64;
-            state.virtual_utc_ms.saturating_add(advance_ms)
-        } else {
-            state.virtual_utc_ms
-        }
+        self.state.read().time_at(Instant::now()).0
     }
 
     /// Check if replay is currently playing.
@@ -149,20 +137,11 @@ impl VirtualClock {
 
 impl ClockPort for VirtualClock {
     fn sample(&self) -> ClockReading {
-        let mut state = self.state.write();
-        if state.is_playing {
-            let now = Instant::now();
-            let elapsed = now.duration_since(state.last_real_instant);
-            let advance_ns = (elapsed.as_nanos() as f64 * state.multiplier) as u64;
-            state.virtual_mono_ns = state.virtual_mono_ns.saturating_add(advance_ns);
-            state.virtual_utc_ms = (state.virtual_mono_ns / 1_000_000) as i64;
-            state.last_real_instant = now;
-        }
-
+        let (utc_ms, mono_ns) = self.state.read().time_at(Instant::now());
         ClockReading {
             run_id: self.run_id,
-            mono_ns: MonoNs(state.virtual_mono_ns),
-            unix_ns: Some(state.virtual_utc_ms.saturating_mul(1_000_000)),
+            mono_ns: MonoNs(mono_ns),
+            unix_ns: Some(utc_ms.saturating_mul(1_000_000)),
         }
     }
 }
@@ -197,6 +176,20 @@ mod tests {
 
         assert!(sample2.mono_ns > sample1.mono_ns);
         assert!(sample2.unix_ns.unwrap() > sample1.unix_ns.unwrap());
+    }
+
+    #[test]
+    fn pausing_keeps_elapsed_time_since_the_last_sample() {
+        let clock = VirtualClock::new(RunId::new_random(), 1_000);
+        clock.set_multiplier(10.0);
+        clock.set_playing(true);
+        clock.state.write().last_real_instant -= Duration::from_millis(50);
+        let before = clock.current_utc_ms();
+        assert!(before >= 1_500);
+        clock.set_playing(false);
+        let frozen = clock.sample();
+        assert!(clock.current_utc_ms() >= before);
+        assert_eq!(clock.sample(), frozen);
     }
 
     #[test]

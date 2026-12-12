@@ -5,6 +5,7 @@ use super::clock::VirtualClock;
 use super::driver::make_ingress_tick_batch;
 use super::merge_stream::MergeStream;
 use crate::core::types::{BrokerId, MonoNs, RunId};
+use crate::protocol::IngressItem;
 use crate::tick::engine::TickEngine;
 use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::HashMap;
@@ -56,6 +57,9 @@ impl PlaybackPump {
         run_id: RunId,
         next_sequences: &mut HashMap<BrokerId, u64>,
     ) {
+        if ticks.is_empty() {
+            return;
+        }
         // Batch frames safely below `max_frames_per_broker` so merge runs once per chunk
         // without risking false MERGE_BACKPRESSURE overload diagnostics.
         let max_batch_frames = eng.config.ingress.max_frames_per_broker.clamp(1, 64);
@@ -72,6 +76,14 @@ impl PlaybackPump {
                 end += 1;
             }
             let group = &ticks[start..end];
+            if eng.channels.get(&b_id).is_some_and(|ch| !ch.is_connected) {
+                // The seek month was missing, but playback reached a later partition.
+                eng.on_ingress_item(IngressItem::Connected {
+                    broker_id: b_id,
+                    generation: 1,
+                    connected_at_mono: MonoNs((eff.max(0) as u64).saturating_mul(1_000_000)),
+                });
+            }
             let seq = next_sequences.entry(b_id).or_insert_with(|| {
                 eng.channels
                     .get(&b_id)
@@ -80,13 +92,15 @@ impl PlaybackPump {
             let item = make_ingress_tick_batch(b_id, session, group, *seq, false, run_id);
             *seq += group.len() as u64;
             batch.push(item);
-            if batch.len() >= max_batch_frames {
+            if batch.len() >= max_batch_frames || end == ticks.len() {
                 eng.on_ingress_batch(batch.drain(..), MonoNs::ZERO);
+                // MergeStream already ordered all brokers up to this point. Quiet brokers
+                // must not hold earlier chunks in the queue while we dispatch the next one.
+                eng.advance_connected_watermarks(MonoNs(
+                    (eff.max(0) as u64).saturating_mul(1_000_000),
+                ));
             }
             start = end;
-        }
-        if !batch.is_empty() {
-            eng.on_ingress_batch(batch.drain(..), MonoNs::ZERO);
         }
     }
 
@@ -124,20 +138,19 @@ impl PlaybackPump {
             let is_playing = clock.is_playing();
             let current_utc = clock.current_utc_ms();
 
-            if !is_playing && last_drained_utc == current_utc {
+            if !is_playing && (current_utc == 0 || last_drained_utc == current_utc) {
                 thread::sleep(Duration::from_millis(10));
                 continue;
             }
 
             {
                 let mut stream = merge_stream.write();
+                // A seek may have replaced the cursor while we waited for the lock.
+                // Checking only after pop would discard ticks from the new session.
+                if session_epoch.load(Ordering::SeqCst) != current_session {
+                    continue;
+                }
                 stream.pop_up_to_buf(current_utc, current_batch_limit, &mut tick_buf);
-            }
-
-            let post_pop_session = session_epoch.load(Ordering::SeqCst);
-            if post_pop_session != current_session {
-                // A seek occurred while popping ticks; discard stale ticks
-                continue;
             }
 
             let tick_count = tick_buf.len();
@@ -175,8 +188,11 @@ impl PlaybackPump {
                         );
                     }
 
-                    // Advance watermark for all connected channels to current_mono and drain merge in a single pass
-                    eng.advance_connected_watermarks(current_mono);
+                    // A full buffer can leave earlier events in the stream. Advancing to
+                    // the clock now would expire their pending lead/lag matches.
+                    if !has_more {
+                        eng.advance_connected_watermarks(current_mono);
+                    }
                     (
                         eng.projection_revision != rev_before || !is_playing,
                         eng.has_pending_frames(),

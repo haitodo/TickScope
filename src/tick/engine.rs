@@ -43,7 +43,15 @@ pub struct BrokerChannelState {
     pub auto_utc_offset: bool,
     pub active_utc_offset_sec: i32,
     pub utc_verified: bool,
-    pub(crate) fast_spread_recorded: VecDeque<(SessionId, Sequence)>,
+    // Frames are FIFO within a broker. The merge ledger may still be behind this sequence.
+    fast_sequence: Option<(SessionId, Sequence)>,
+}
+
+impl BrokerChannelState {
+    fn accepts_frame(&self, frame: &ReceivedFrame) -> bool {
+        self.is_connected
+            && (self.generation == 0 || self.generation == frame.connection_generation)
+    }
 }
 
 /// Broker name for log messages, or `"Unknown"` when the id is not configured.
@@ -128,7 +136,7 @@ impl TickEngine {
                     auto_utc_offset: b.auto_utc_offset,
                     active_utc_offset_sec: initial_offset,
                     utc_verified: initial_verified,
-                    fast_spread_recorded: VecDeque::new(),
+                    fast_sequence: None,
                 },
             );
 
@@ -286,7 +294,8 @@ impl TickEngine {
             ch.ledger.reset();
             ch.session_id = None;
             ch.is_connected = true;
-            ch.fast_spread_recorded.clear();
+            ch.fast_sequence = None;
+            ch.generation = 0;
         }
 
         self.candle_book = CandleBook::with_retentions(&self.config.history.retentions);
@@ -427,14 +436,21 @@ impl TickEngine {
     }
 
     /// Apply a batch of ingress items and run overflow/merge drainage once at the end of the batch.
-    pub fn on_ingress_batch(&mut self, items: impl IntoIterator<Item = IngressItem>, processing_mono_ns: MonoNs) {
+    pub fn on_ingress_batch(
+        &mut self,
+        items: impl IntoIterator<Item = IngressItem>,
+        processing_mono_ns: MonoNs,
+    ) {
         let mut touched_brokers: [Option<BrokerId>; 16] = [None; 16];
         let mut touched_len = 0usize;
         let mut extra_touched: Vec<BrokerId> = Vec::new();
 
         for item in items {
             let bid = item.broker_id();
-            let requires_immediate_drain = matches!(item, IngressItem::Connected { .. } | IngressItem::End { .. });
+            let requires_immediate_drain = matches!(
+                item,
+                IngressItem::Connected { .. } | IngressItem::End { .. }
+            );
             if requires_immediate_drain {
                 self.drain_and_process_merge();
             }
@@ -455,7 +471,12 @@ impl TickEngine {
             }
         }
 
-        for bid in touched_brokers[..touched_len].iter().flatten().copied().chain(extra_touched) {
+        for bid in touched_brokers[..touched_len]
+            .iter()
+            .flatten()
+            .copied()
+            .chain(extra_touched)
+        {
             self.force_drain_overflow(bid);
         }
         self.drain_and_process_merge();
@@ -470,20 +491,20 @@ impl TickEngine {
         self.processing_mono_ns = processing_mono_ns;
         let broker_id = item.broker_id();
         let mut close_diagnostic = None;
-        let mut fast_quote = None;
-
         let mut revision_bumped = false;
 
-        let is_disconnected = {
+        {
             let Some(ch) = self.channels.get_mut(&broker_id) else {
                 return;
             };
 
             match item {
                 IngressItem::Connected { generation, .. } => {
+                    if generation < ch.generation {
+                        return;
+                    }
                     ch.is_connected = true;
                     ch.generation = generation;
-                    ch.fast_spread_recorded.clear();
                     self.latest_quotes.remove(&broker_id);
                     self.fast_quotes.remove(&broker_id);
                     if let Some(h) = self.health_states.get_mut(&broker_id) {
@@ -492,6 +513,7 @@ impl TickEngine {
                         h.last_live_tick_rx_mono = None;
                         h.last_heartbeat_rx_mono = None;
                         h.heartbeat = HeartbeatState::Unknown;
+                        h.phase = PhaseState::Unknown;
                     }
                     revision_bumped = true;
                 }
@@ -501,11 +523,28 @@ impl TickEngine {
                     }
                 }
                 IngressItem::Frame(rf) => {
+                    if !ch.accepts_frame(&rf) {
+                        return;
+                    }
                     if rf.rx_mono_ns > ch.watermark {
                         ch.watermark = rf.rx_mono_ns;
                     }
                     ch.pending_frame_bytes = ch.pending_frame_bytes.saturating_add(rf.wire_len());
-                    fast_quote = Self::extract_fast_path_quote(broker_id, &rf);
+                    // Each broker can update its own display without waiting for the global merge.
+                    let latest = self
+                        .spread_trackers
+                        .get_mut(&broker_id)
+                        .and_then(|st| Self::observe_fast_path(ch, st, &rf));
+                    if let Some(quote) = latest {
+                        if !quote.is_warmup {
+                            if let Some(h) = self.health_states.get_mut(&broker_id) {
+                                h.last_live_tick_rx_mono = Some(quote.rx_mono_ns);
+                                h.data_freshness = FreshnessState::Live;
+                            }
+                        }
+                        self.fast_quotes.insert(broker_id, quote);
+                        revision_bumped = true;
+                    }
                     ch.pending_frames.push_back(rf);
                 }
                 IngressItem::End {
@@ -513,11 +552,12 @@ impl TickEngine {
                 } => {
                     if generation == 0 || ch.generation == 0 || ch.generation == generation {
                         ch.is_connected = false;
-                        ch.fast_spread_recorded.clear();
                         self.latest_quotes.remove(&broker_id);
                         self.fast_quotes.remove(&broker_id);
                         if let Some(h) = self.health_states.get_mut(&broker_id) {
                             h.connection = ConnectionState::Disconnected;
+                            h.data_freshness = FreshnessState::Unknown;
+                            h.heartbeat = HeartbeatState::Unknown;
                         }
                         close_diagnostic = Some(Diagnostic {
                             code: "CONNECTION_CLOSED".to_string(),
@@ -534,8 +574,7 @@ impl TickEngine {
                     }
                 }
             }
-            !ch.is_connected
-        };
+        }
         if revision_bumped {
             self.projection_revision += 1;
         }
@@ -543,19 +582,8 @@ impl TickEngine {
             self.push_diagnostic(diagnostic);
         }
 
-        // Fast Path: Immediately expose the latest quote from the arriving frame
-        // without waiting for the global merge watermark. This allows individual
-        // broker quotes and headers to update with 0ms cross-broker wait latency.
-        if let Some((quote, rx_mono_ns, is_warmup)) = fast_quote {
-            self.apply_fast_path_quote(broker_id, quote, rx_mono_ns, is_warmup);
-        }
-
         if drain_overflow_now {
             self.force_drain_overflow(broker_id);
-        }
-        if is_disconnected {
-            self.latest_quotes.remove(&broker_id);
-            self.fast_quotes.remove(&broker_id);
         }
     }
 
@@ -645,76 +673,63 @@ impl TickEngine {
         }
     }
 
-    fn extract_fast_path_quote(
-        broker_id: BrokerId,
+    /// Apply the same strictly increasing sequence rule as the merge ledger, including
+    /// invalid ticks. Reconnects can resend a prefix of a batch from the same session.
+    fn observe_fast_path(
+        ch: &mut BrokerChannelState,
+        spreads: &mut SpreadTracker,
         rf: &ReceivedFrame,
-    ) -> Option<(Quote, MonoNs, bool)> {
-        if let FramePayload::TickBatch(ticks) = &rf.frame.payload {
-            let is_warmup = (rf.frame.header.header_flags & HEADER_FLAG_WARMUP) != 0;
-            if let Some(last_tick) = ticks.iter().rev().find(|t| {
-                t.bid.is_finite()
-                    && t.ask.is_finite()
-                    && t.bid > 0.0
-                    && t.ask > 0.0
-                    && t.ask >= t.bid
-            }) {
-                let quote = Quote {
-                    tick_id: TickId {
-                        broker_id,
-                        session_id: rf.frame.header.session_id,
-                        sequence: last_tick.sequence,
-                    },
-                    bid: last_tick.bid,
-                    ask: last_tick.ask,
-                    mid: (last_tick.bid + last_tick.ask) / 2.0,
-                    spread: last_tick.ask - last_tick.bid,
-                    rx_mono_ns: rf.rx_mono_ns,
-                    utc_ms: Some(UtcMs(last_tick.broker_time_msc)),
-                    is_warmup,
-                    is_valid: true,
-                };
-                return Some((quote, rf.rx_mono_ns, is_warmup));
+    ) -> Option<Quote> {
+        let ticks = match &rf.frame.payload {
+            FramePayload::TickBatch(ticks) => ticks,
+            FramePayload::Heartbeat(hb) => {
+                if ch
+                    .fast_sequence
+                    .is_some_and(|(sid, _)| sid != hb.session_id)
+                {
+                    ch.fast_sequence = None;
+                }
+                return None;
+            }
+            _ => return None,
+        };
+        let session = rf.frame.header.session_id;
+        let mut latest = None;
+        for tick in ticks {
+            if ch
+                .fast_sequence
+                .is_some_and(|(sid, seq)| sid == session && tick.sequence <= seq)
+            {
+                continue;
+            }
+            ch.fast_sequence = Some((session, tick.sequence));
+            let quote = Self::frame_quote(rf, tick);
+            if quote.is_valid {
+                spreads.record_spread(quote.spread, (!quote.is_warmup).then_some(quote.rx_mono_ns));
+                latest = Some(quote);
             }
         }
-        None
+        latest
     }
 
-    fn apply_fast_path_quote(
-        &mut self,
-        broker_id: BrokerId,
-        quote: Quote,
-        rx_mono_ns: MonoNs,
-        is_warmup: bool,
-    ) {
-        let should_update = match self.fast_quotes.get(&broker_id) {
-            Some(existing) => {
-                quote.tick_id.session_id != existing.tick_id.session_id
-                    || quote.tick_id.sequence >= existing.tick_id.sequence
-                    || rx_mono_ns >= existing.rx_mono_ns
-            }
-            None => true,
-        };
-
-        if should_update {
-            if let Some(st) = self.spread_trackers.get_mut(&broker_id) {
-                st.on_quote(quote.spread, rx_mono_ns);
-                if let Some(ch) = self.channels.get_mut(&broker_id) {
-                    let cap = ch.max_pending_frames.saturating_add(16);
-                    if ch.fast_spread_recorded.len() >= cap {
-                        ch.fast_spread_recorded.pop_front();
-                    }
-                    ch.fast_spread_recorded
-                        .push_back((quote.tick_id.session_id, quote.tick_id.sequence));
-                }
-            }
-            if let Some(h) = self.health_states.get_mut(&broker_id) {
-                if !is_warmup {
-                    h.last_live_tick_rx_mono = Some(rx_mono_ns);
-                    h.data_freshness = FreshnessState::Live;
-                }
-            }
-            self.fast_quotes.insert(broker_id, quote);
-            self.projection_revision += 1;
+    fn frame_quote(rf: &ReceivedFrame, tick: &crate::protocol::TickRecord) -> Quote {
+        Quote {
+            tick_id: TickId {
+                broker_id: rf.frame.header.broker_id,
+                session_id: rf.frame.header.session_id,
+                sequence: tick.sequence,
+            },
+            bid: tick.bid,
+            ask: tick.ask,
+            mid: (tick.bid + tick.ask) / 2.0,
+            spread: tick.ask - tick.bid,
+            rx_mono_ns: rf.rx_mono_ns,
+            utc_ms: Some(UtcMs(tick.broker_time_msc)),
+            is_warmup: rf.frame.header.header_flags & HEADER_FLAG_WARMUP != 0,
+            is_valid: tick.bid.is_finite()
+                && tick.ask.is_finite()
+                && tick.bid > 0.0
+                && tick.ask >= tick.bid,
         }
     }
 
@@ -776,15 +791,14 @@ impl TickEngine {
             .map(|_| Instant::now());
         let broker_id = rf.frame.header.broker_id;
         let mut sequence_gaps: Option<Vec<(u64, u64)>> = None;
+        let ch = self.channels.get_mut(&broker_id).unwrap();
+        let active_connection = ch.accepts_frame(&rf);
 
         // 1. Process payload according to message type
         match &rf.frame.payload {
             FramePayload::TickBatch(ticks) => {
-                let ch = self.channels.get_mut(&broker_id).unwrap();
                 if ch.session_id != Some(rf.frame.header.session_id) {
                     ch.ledger.reset();
-                    ch.fast_spread_recorded
-                        .retain(|&(sid, _)| sid == rf.frame.header.session_id);
                 }
                 ch.session_id = Some(rf.frame.header.session_id);
 
@@ -847,33 +861,14 @@ impl TickEngine {
 
                 for tick in ticks {
                     let (disp, gap) = ch.ledger.observe(tick.sequence);
-                    let fast_spread_key = (rf.frame.header.session_id, tick.sequence);
-                    let already_counted_spread = if ch.fast_spread_recorded.front()
-                        == Some(&fast_spread_key)
-                    {
-                        ch.fast_spread_recorded.pop_front();
-                        true
-                    } else if let Some(pos) = ch
-                        .fast_spread_recorded
-                        .iter()
-                        .position(|&entry| entry == fast_spread_key)
-                    {
-                        ch.fast_spread_recorded.remove(pos);
-                        true
-                    } else {
-                        false
-                    };
                     if let Some(gap_range) = gap {
                         sequence_gaps.get_or_insert_with(Vec::new).push(gap_range);
                     }
                     if disp == SequenceDisposition::New {
-                        let is_warmup = (rf.frame.header.header_flags & HEADER_FLAG_WARMUP) != 0;
+                        let quote = Self::frame_quote(&rf, tick);
+                        let is_warmup = quote.is_warmup;
                         let obs = ObservedTick {
-                            tick_id: TickId {
-                                broker_id,
-                                session_id: rf.frame.header.session_id,
-                                sequence: tick.sequence,
-                            },
+                            tick_id: quote.tick_id,
                             record: *tick,
                             rx_mono_ns: rf.rx_mono_ns,
                             rx_unix_ns: rf.rx_unix_ns,
@@ -883,29 +878,6 @@ impl TickEngine {
                             segment_id: 1,
                             disposition: disp,
                         };
-
-                        let quote = Quote {
-                            tick_id: obs.tick_id,
-                            bid: tick.bid,
-                            ask: tick.ask,
-                            mid: (tick.bid + tick.ask) / 2.0,
-                            spread: tick.ask - tick.bid,
-                            rx_mono_ns: rf.rx_mono_ns,
-                            utc_ms: Some(UtcMs(tick.broker_time_msc)),
-                            is_warmup,
-                            is_valid: tick.bid.is_finite()
-                                && tick.ask.is_finite()
-                                && tick.bid > 0.0
-                                && tick.ask > 0.0
-                                && tick.ask >= tick.bid,
-                        };
-
-                        // Update spread tracker (skipping the tick already recorded by fast path)
-                        if quote.is_valid && !already_counted_spread {
-                            if let Some(st) = self.spread_trackers.get_mut(&broker_id) {
-                                st.on_quote(quote.spread, rf.rx_mono_ns);
-                            }
-                        }
 
                         // Feed CandleBook if valid
                         if quote.is_valid {
@@ -945,20 +917,14 @@ impl TickEngine {
                             );
                         }
 
-                        // Store latest quote in chronological merge order
-                        if quote.is_valid {
+                        // Accepted frames still contribute to history after a disconnect, but
+                        // must not restore an old connection's quote or freshness.
+                        if quote.is_valid && active_connection {
                             self.latest_quotes.insert(broker_id, quote);
-                            if self
-                                .fast_quotes
-                                .get(&broker_id)
-                                .is_none_or(|fq| fq.rx_mono_ns <= rf.rx_mono_ns)
-                            {
-                                self.fast_quotes.insert(broker_id, quote);
-                            }
                         }
 
                         // Evaluate move detectors for ALL brokers to drive multi-broker bursts and fingerprints
-                        if quote.is_valid && !quote.is_warmup {
+                        if active_connection && quote.is_valid && !quote.is_warmup {
                             let move_event = self
                                 .move_detectors
                                 .get_mut(&broker_id)
@@ -1011,7 +977,10 @@ impl TickEngine {
 
                         // If broker is part of active pair, update price diff series
                         let (a, b) = self.active_pair;
-                        if (broker_id == a || broker_id == b) && quote.is_valid && !quote.is_warmup
+                        if active_connection
+                            && (broker_id == a || broker_id == b)
+                            && quote.is_valid
+                            && !quote.is_warmup
                         {
                             let fresh = |id| {
                                 self.latest_quotes.get(&id).filter(|q| {
@@ -1044,7 +1013,7 @@ impl TickEngine {
                         }
 
                         // Append point to Realtime Quote Path history for all active brokers
-                        if !self.suppress_quote_history {
+                        if !self.suppress_quote_history && quote.is_valid {
                             let tick_mono_ns = if is_warmup {
                                 let tick_utc_ms =
                                     tick.broker_time_msc - (i64::from(utc_offset) * 1000);
@@ -1064,7 +1033,8 @@ impl TickEngine {
                             };
 
                             let merge_target = if !self.realtime_quote_history.is_empty()
-                                && tick_mono_ns < self.realtime_quote_history.back().unwrap().mono_ns
+                                && tick_mono_ns
+                                    < self.realtime_quote_history.back().unwrap().mono_ns
                             {
                                 let idx = self
                                     .realtime_quote_history
@@ -1078,10 +1048,9 @@ impl TickEngine {
                                 {
                                     Some((idx, true))
                                 } else if idx > 0
-                                    && tick_mono_ns
-                                        .0
-                                        .saturating_sub(self.realtime_quote_history[idx - 1].mono_ns.0)
-                                        <= 20_000_000
+                                    && tick_mono_ns.0.saturating_sub(
+                                        self.realtime_quote_history[idx - 1].mono_ns.0,
+                                    ) <= 20_000_000
                                 {
                                     Some((idx - 1, true))
                                 } else {
@@ -1097,9 +1066,7 @@ impl TickEngine {
                                 p.consensus_mid = compute_median_from_mids(&p.broker_mids);
                             } else {
                                 let mut mids = HashMap::with_capacity(self.latest_quotes.len());
-                                if quote.is_valid && quote.mid.is_finite() {
-                                    mids.insert(broker_id, quote.mid);
-                                }
+                                mids.insert(broker_id, quote.mid);
                                 for (&bid, q) in &self.latest_quotes {
                                     if bid != broker_id
                                         && q.is_valid
@@ -1132,7 +1099,8 @@ impl TickEngine {
                                 }
                             }
 
-                            while self.realtime_quote_history.len() > self.config.display.visible_ticks
+                            while self.realtime_quote_history.len()
+                                > self.config.display.visible_ticks
                             {
                                 self.realtime_quote_history.pop_front();
                             }
@@ -1141,10 +1109,6 @@ impl TickEngine {
                         // Update health
                         if let Some(h) = self.health_states.get_mut(&broker_id) {
                             h.total_ticks_received += 1;
-                            if !is_warmup && quote.is_valid {
-                                h.last_live_tick_rx_mono = Some(rf.rx_mono_ns);
-                                h.data_freshness = FreshnessState::Live;
-                            }
                         }
                     }
                 }
@@ -1169,14 +1133,15 @@ impl TickEngine {
                 }
             }
             FramePayload::Heartbeat(hb) => {
-                let ch = self.channels.get_mut(&broker_id).unwrap();
                 if ch.session_id != Some(hb.session_id) {
                     ch.ledger.reset();
                 }
                 ch.session_id = Some(hb.session_id);
-                if let Some(h) = self.health_states.get_mut(&broker_id) {
-                    h.last_heartbeat_rx_mono = Some(rf.rx_mono_ns);
-                    h.heartbeat = HeartbeatState::Ok;
+                if active_connection {
+                    if let Some(h) = self.health_states.get_mut(&broker_id) {
+                        h.last_heartbeat_rx_mono = Some(rf.rx_mono_ns);
+                        h.heartbeat = HeartbeatState::Ok;
+                    }
                 }
 
                 if ch.timezone_rule == TimezoneRule::NyClose {
@@ -1222,7 +1187,7 @@ impl TickEngine {
                     }
                 }
             }
-            FramePayload::Status(st) => {
+            FramePayload::Status(st) if active_connection => {
                 if let Some(h) = self.health_states.get_mut(&broker_id) {
                     h.phase = if st.phase == PHASE_WARMING {
                         PhaseState::Warming
@@ -1231,7 +1196,7 @@ impl TickEngine {
                     };
                 }
             }
-            FramePayload::BatchAck(_) => {}
+            FramePayload::Status(_) | FramePayload::BatchAck(_) => {}
         }
 
         if let Some(h) = self.health_states.get_mut(&broker_id) {
@@ -1316,31 +1281,36 @@ impl TickEngine {
         warmup_ticks: &[crate::replay::ReplayTick],
         target_utc_ms: i64,
     ) {
-        if warmup_ticks.is_empty() {
+        self.realtime_quote_history.clear();
+        let max_ticks = self.config.display.visible_ticks;
+        if warmup_ticks.is_empty() || max_ticks == 0 {
             return;
         }
 
-        let visible_sec = self.config.display.visible_seconds.max(60);
-        let cutoff_utc_ms = target_utc_ms.saturating_sub((visible_sec as i64 + 10) * 1000);
-        let max_ticks = self.config.display.visible_ticks.max(1200);
+        let visible_ms = self
+            .config
+            .display
+            .visible_seconds
+            .saturating_add(10)
+            .saturating_mul(1000);
+        let cutoff_utc_ms = target_utc_ms.saturating_sub_unsigned(visible_ms);
+        let split_idx = warmup_ticks
+            .partition_point(|t| t.effective_utc_ms() < cutoff_utc_ms)
+            .max(warmup_ticks.len().saturating_sub(max_ticks));
+        let (earlier, recent_ticks) = warmup_ticks.split_at(split_idx);
 
-        // 1. Identify latest mid for each broker prior to cutoff_utc_ms so broker lines start fully connected
-        let mut current_mids: HashMap<BrokerId, f64> = HashMap::new();
-        let mut split_idx = 0;
-        for (i, t) in warmup_ticks.iter().enumerate() {
-            let eff_utc = t.effective_utc_ms();
-            if eff_utc >= cutoff_utc_ms && (warmup_ticks.len() - i) <= max_ticks {
-                split_idx = i;
-                break;
-            }
+        // Only the last quote per broker before the visible window is needed to seed it.
+        let mut current_mids = HashMap::with_capacity(self.channels.len());
+        for t in earlier.iter().rev() {
             if t.bid.is_finite() && t.ask.is_finite() && t.bid > 0.0 && t.ask >= t.bid {
-                current_mids.insert(t.broker_id, (t.bid + t.ask) / 2.0);
+                current_mids
+                    .entry(t.broker_id)
+                    .or_insert((t.bid + t.ask) / 2.0);
+                if current_mids.len() == self.channels.len() {
+                    break;
+                }
             }
         }
-
-        // 2. Clear transient quote history and build chronologically interleaved points
-        let recent_ticks = &warmup_ticks[split_idx..];
-        self.realtime_quote_history.clear();
 
         let mut last_mono_ns = MonoNs::ZERO;
         for t in recent_ticks {
@@ -1368,25 +1338,21 @@ impl TickEngine {
                     broker_mids: current_mids.clone(),
                     consensus_mid,
                 });
-
-                while self.realtime_quote_history.len() > max_ticks {
-                    self.realtime_quote_history.pop_front();
-                }
             }
         }
 
-        // 3. Anchor latest quotes up to target_mono so chart lines extend right to the seek point
+        // Anchor latest quotes up to target_mono so chart lines extend right to the seek point.
         let target_mono = MonoNs((target_utc_ms.max(0) as u64).saturating_mul(1_000_000));
         if !current_mids.is_empty() && last_mono_ns < target_mono {
             let consensus_mid = compute_median_from_mids(&current_mids);
-            self.realtime_quote_history.push_back(RealtimeQuotePoint {
-                mono_ns: target_mono,
-                broker_mids: current_mids.clone(),
-                consensus_mid,
-            });
-            while self.realtime_quote_history.len() > max_ticks {
+            if self.realtime_quote_history.len() == max_ticks {
                 self.realtime_quote_history.pop_front();
             }
+            self.realtime_quote_history.push_back(RealtimeQuotePoint {
+                mono_ns: target_mono,
+                broker_mids: current_mids,
+                consensus_mid,
+            });
         }
     }
 }
@@ -1473,32 +1439,135 @@ mod tests {
         })
     }
 
-    #[test]
-    fn fast_path_and_merge_do_not_double_count_spread_ticks() {
+    fn test_tick(sequence: Sequence, bid: f64) -> TickRecord {
+        TickRecord {
+            sequence,
+            broker_time_msc: 1_700_000_000_000 + sequence as i64,
+            ea_elapsed_us: 10,
+            bid,
+            ask: bid + 0.002,
+            last: 0.0,
+            volume: 1,
+            volume_real: 1.0,
+            flags: 0,
+            reserved: 0,
+        }
+    }
+
+    fn connected_engine() -> TickEngine {
         let mut engine = TickEngine::new(make_two_broker_config());
-        for bid in [1, 2] {
+        for broker_id in [1, 2] {
             engine.on_ingress_item(IngressItem::Connected {
-                broker_id: bid,
+                broker_id,
                 generation: 1,
-                connected_at_mono: MonoNs(1_000_000),
+                connected_at_mono: MonoNs::ZERO,
             });
         }
+        engine
+    }
 
-        // Send a 3-tick batch for broker 1 while broker 2's watermark is still 0 (fast path fires).
-        let ticks = (1..=3)
-            .map(|seq| TickRecord {
-                sequence: seq,
-                broker_time_msc: 1_700_000_000_000 + seq as i64 * 10,
-                ea_elapsed_us: 10,
-                bid: 150.000,
-                ask: 150.003,
-                last: 0.0,
-                volume: 1,
-                volume_real: 1.0,
-                flags: 0,
-                reserved: 0,
-            })
-            .collect();
+    #[test]
+    fn retransmissions_do_not_refresh_quotes_or_inflate_tick_rate() {
+        let mut engine = connected_engine();
+        let first = test_tick(0, 150.0);
+        let next = test_tick(1, 151.0);
+        engine.on_ingress_item(make_tick_frame(1, 10, vec![first, next], MonoNs(10)));
+        engine.on_ingress_item(make_tick_frame(1, 10, vec![first], MonoNs(20)));
+        let before = engine.make_projection_at(UtcMs::ZERO, MonoNs(20));
+        let latest = before.broker_overviews[0].latest_quote.unwrap();
+        assert_eq!(latest.tick_id.sequence, 1);
+        assert_eq!(latest.rx_mono_ns, MonoNs(10));
+
+        engine.advance_connected_watermarks(MonoNs(30));
+        engine.on_ingress_item(make_tick_frame(1, 10, vec![next], MonoNs(40)));
+        engine.advance_connected_watermarks(MonoNs(40));
+        let after = engine.make_projection_at(UtcMs::ZERO, MonoNs(40));
+        let broker = &after.broker_overviews[0];
+        assert_eq!(broker.health.total_ticks_received, 2);
+        assert_eq!(broker.health.last_live_tick_rx_mono, Some(MonoNs(10)));
+        assert_eq!(broker.tick_rate_1s, 2.0);
+
+        // A different source session may legitimately restart at zero.
+        engine.on_ingress_item(make_tick_frame(1, 11, vec![first], MonoNs(50)));
+        let restarted = engine.make_projection_at(UtcMs::ZERO, MonoNs(50));
+        assert_eq!(
+            restarted.broker_overviews[0]
+                .latest_quote
+                .unwrap()
+                .tick_id
+                .session_id,
+            11
+        );
+        assert_eq!(restarted.broker_overviews[0].tick_rate_1s, 3.0);
+    }
+
+    #[test]
+    fn pending_frames_cannot_restore_closed_connection_quotes() {
+        let mut engine = connected_engine();
+        let tick = test_tick(0, 150.0);
+        engine.on_ingress_item(make_tick_frame(1, 10, vec![tick], MonoNs(10)));
+        engine.on_ingress_item(IngressItem::End {
+            broker_id: 1,
+            generation: 1,
+            reason: "closed".into(),
+        });
+        engine.advance_connected_watermarks(MonoNs(20));
+        let projection = engine.make_projection_at(UtcMs::ZERO, MonoNs(20));
+        let broker = &projection.broker_overviews[0];
+        assert_eq!(broker.health.total_ticks_received, 1);
+        assert!(broker.latest_quote.is_none());
+        assert!(engine.latest_quote(1).is_none());
+
+        engine.on_ingress_item(IngressItem::Connected {
+            broker_id: 1,
+            generation: 2,
+            connected_at_mono: MonoNs(30),
+        });
+        engine.on_ingress_item(make_tick_frame(
+            1,
+            10,
+            vec![test_tick(1, 151.0)],
+            MonoNs(40),
+        ));
+        engine.advance_connected_watermarks(MonoNs(40));
+        assert!(engine.latest_quote(1).is_none());
+        assert!(engine.make_projection(UtcMs::ZERO).broker_overviews[0]
+            .latest_quote
+            .is_none());
+    }
+
+    #[test]
+    fn warmup_and_invalid_quotes_do_not_count_as_live_ticks() {
+        let mut engine = connected_engine();
+        let mut warmup = make_tick_frame(1, 10, vec![test_tick(0, 150.0)], MonoNs(5));
+        if let IngressItem::Frame(rf) = &mut warmup {
+            rf.frame.header.header_flags = HEADER_FLAG_WARMUP;
+        }
+        engine.on_ingress_item(warmup);
+        let zero_spread = TickRecord {
+            ask: 151.0,
+            ..test_tick(1, 151.0)
+        };
+        let invalid = test_tick(2, f64::NAN);
+        engine.on_ingress_item(make_tick_frame(
+            1,
+            10,
+            vec![zero_spread, invalid],
+            MonoNs(10),
+        ));
+        engine.advance_connected_watermarks(MonoNs(10));
+        let projection = engine.make_projection_at(UtcMs::ZERO, MonoNs(10));
+        let broker = &projection.broker_overviews[0];
+        assert_eq!(broker.tick_rate_1s, 1.0);
+        assert_eq!(broker.min_spread, Some(0.0));
+        assert_eq!(broker.latest_quote.unwrap().bid, 151.0);
+        assert_eq!(projection.realtime_quote_points.len(), 2);
+    }
+
+    #[test]
+    fn fast_path_and_merge_do_not_double_count_spread_ticks() {
+        let mut engine = connected_engine();
+        let ticks = (1..=3).map(|seq| test_tick(seq, 150.0)).collect();
         engine.on_ingress_item(make_tick_frame(1, 100, ticks, MonoNs(50_000_000)));
 
         // Advance broker 2 so the frame drains through `process_frame`.
@@ -1522,30 +1591,20 @@ mod tests {
 
     #[test]
     fn engine_watermark_advancement_expires_pending_matcher_events() {
-        let mut engine = TickEngine::new(make_two_broker_config());
-        for bid in [1, 2] {
-            engine.on_ingress_item(IngressItem::Connected {
-                broker_id: bid,
-                generation: 1,
-                connected_at_mono: MonoNs(1_000_000),
-            });
-        }
-
+        let mut engine = connected_engine();
         // Trigger a significant upward move on broker 1 (> 2 points = 0.002).
-        let mk = |seq: u64, bid: f64| TickRecord {
-            sequence: seq,
-            broker_time_msc: 1_700_000_000_000 + seq as i64 * 100,
-            ea_elapsed_us: 10,
-            bid,
-            ask: bid + 0.002,
-            last: 0.0,
-            volume: 1,
-            volume_real: 1.0,
-            flags: 0,
-            reserved: 0,
-        };
-        engine.on_ingress_item(make_tick_frame(1, 10, vec![mk(1, 150.000)], MonoNs(10_000_000)));
-        engine.on_ingress_item(make_tick_frame(1, 10, vec![mk(2, 150.010)], MonoNs(50_000_000)));
+        engine.on_ingress_item(make_tick_frame(
+            1,
+            10,
+            vec![test_tick(1, 150.000)],
+            MonoNs(10_000_000),
+        ));
+        engine.on_ingress_item(make_tick_frame(
+            1,
+            10,
+            vec![test_tick(2, 150.010)],
+            MonoNs(50_000_000),
+        ));
         engine.on_ingress_item(IngressItem::Progress {
             broker_id: 2,
             watermark_ns: MonoNs(60_000_000),

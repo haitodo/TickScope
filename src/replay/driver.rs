@@ -223,8 +223,10 @@ impl ReplayDriverContext {
                 is_playing,
                 multiplier,
             } => {
-                let session = self.session_epoch.fetch_add(1, Ordering::SeqCst) + 1;
-                StateRebuilder::rebuild_at(
+                // The WebSocket consumer is the only writer. The pump must not see the
+                // next session with the previous cursor or clock.
+                let session = self.session_epoch.load(Ordering::SeqCst) + 1;
+                StateRebuilder::rebuild_and_publish(
                     super::rebuilder::RebuildTarget {
                         target_utc_ms,
                         is_playing,
@@ -238,6 +240,7 @@ impl ReplayDriverContext {
                         merge_stream: &self.merge_stream,
                         tick_wake: &self.tick_wake,
                     },
+                    Some(&self.session_epoch),
                 );
             }
             ArbiterAction::PlaybackUpdate {
