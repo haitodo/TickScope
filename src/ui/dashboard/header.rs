@@ -1,8 +1,8 @@
-use super::controls::{icon_button, Icon};
+use super::controls::{disclosure, icon_button, Icon};
 use super::DashboardApp;
 use crate::core::models::UiSnapshot;
 use crate::core::types::{ConnectionState, FreshnessState};
-use crate::ui::{chart, style};
+use crate::ui::{chart, fonts, style};
 use egui::{vec2, Rect, RichText, Stroke};
 
 const HEADER_HEIGHT: f32 = 32.0;
@@ -24,8 +24,7 @@ pub fn render_top_header(app: &mut DashboardApp, ui: &mut egui::Ui, snapshot: &U
                     .max_rect(content)
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
-            row.spacing_mut().interact_size.y = 22.0;
-            row.spacing_mut().button_padding = vec2(7.0, 3.0);
+            style::compact_controls(&mut row, 7.0);
             row.spacing_mut().item_spacing.x = 6.0;
             let compact = row.available_width() < 540.0;
             let (mark, _) = row.allocate_exact_size(vec2(16.0, 16.0), egui::Sense::hover());
@@ -42,11 +41,11 @@ pub fn render_top_header(app: &mut DashboardApp, ui: &mut egui::Ui, snapshot: &U
                     .rect_filled(Rect::from_center_size(c, vec2(3.5, 6.0)), 0.5, color);
             }
             if !compact {
-                row.label(RichText::new("TickScope").size(13.0).strong());
+                row.label(RichText::new("TickScope").font(fonts::heading()));
                 row.add_space(4.0);
             }
             if app.is_replay {
-                row.label(RichText::new("REPLAY").size(11.0).color(style::WARNING));
+                row.label(RichText::new("REPLAY").small().color(style::WARNING));
             }
             let broker = broker_pill(app, &mut row, snapshot, compact);
             let actions_left = row
@@ -66,13 +65,15 @@ pub fn render_top_header(app: &mut DashboardApp, ui: &mut egui::Ui, snapshot: &U
                     }
                     if app.trade_store.is_some() {
                         ui.add_enabled_ui(app.show_trade_overlay, |ui| {
-                            ui.toggle_value(&mut app.show_trade_history, "決済履歴");
+                            let label = fonts::button("決済履歴", app.show_trade_history);
+                            ui.toggle_value(&mut app.show_trade_history, label);
                         });
-                        ui.toggle_value(&mut app.show_trade_overlay, "取引表示")
+                        let label = fonts::button("取引表示", app.show_trade_overlay);
+                        ui.toggle_value(&mut app.show_trade_overlay, label)
                             .on_hover_text("ローソク足に取引を表示  [V]");
                     }
                     if !app.is_replay {
-                        ui.menu_button("MT5  ▾", |ui| mt5_actions(app, ui));
+                        ui.menu_button(("MT5", disclosure(false)), |ui| mt5_actions(app, ui));
                     }
                     ui.cursor().right()
                 })
@@ -113,25 +114,21 @@ fn broker_pill(
     } else {
         style::WARNING
     };
-    let arrow = if app.show_broker_overview {
-        "▴"
-    } else {
-        "▾"
-    };
+    let open = app.show_broker_overview;
     let status = if live != total && !compact {
-        format!("   受信 {live}/{total}")
+        format!("  受信 {live}/{total}")
     } else {
         String::new()
     };
+    let dot = egui::Atom::paint(vec2(8.0, 8.0), move |ui, args| {
+        ui.painter().circle_filled(args.rect.center(), 4.0, color);
+    });
+    let label = fonts::button(format!("{visible}/{total}  ブローカー{status}"), open);
     let pill = ui.add(
-        egui::Button::new(format!(
-            "     {visible}/{total}  ブローカー{status}  {arrow}"
-        ))
-        .corner_radius(11)
-        .selected(app.show_broker_overview),
+        egui::Button::new((dot, label, disclosure(open)))
+            .corner_radius(11)
+            .selected(open),
     );
-    ui.painter()
-        .circle_filled(pill.rect.left_center() + vec2(10.0, 0.0), 4.0, color);
     let rect = pill.rect;
     if pill
         .on_hover_ui(|ui| {
@@ -173,7 +170,7 @@ fn mt5_actions(app: &mut DashboardApp, ui: &mut egui::Ui) {
                 } else {
                     crate::ui::style::TEXT_DISABLED
                 })
-                .strong(),
+                .font(fonts::emphasis()),
         ),
     );
     let mt5_minimized = app.mt5_minimized;
@@ -231,7 +228,7 @@ fn mt5_actions(app: &mut DashboardApp, ui: &mut egui::Ui) {
                 } else {
                     crate::ui::style::TEXT_DISABLED
                 })
-                .strong(),
+                .font(fonts::emphasis()),
         ),
     );
     if stop_btn

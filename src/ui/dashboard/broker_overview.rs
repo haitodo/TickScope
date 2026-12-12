@@ -1,8 +1,8 @@
-use super::DashboardApp;
+use super::{controls::disclosure, DashboardApp};
 use crate::core::models::{BrokerOverview, UiSnapshot};
 use crate::core::types::{BrokerId, ConnectionState, FreshnessState};
 use crate::runtime::TerminalProcessStatus;
-use crate::ui::style;
+use crate::ui::{fonts, style};
 use eframe::egui;
 use egui::{Color32, RichText};
 
@@ -53,13 +53,13 @@ fn cell<R>(ui: &mut egui::Ui, width: f32, contents: impl FnOnce(&mut egui::Ui) -
     );
     child.set_clip_rect(ui.clip_rect().intersect(rect.expand2(egui::vec2(2.0, 0.0))));
     child.spacing_mut().item_spacing.x = 3.0;
-    child.spacing_mut().button_padding = egui::vec2(4.0, 3.0);
+    style::compact_controls(&mut child, 3.0);
     contents(&mut child)
 }
 
 fn value(ui: &mut egui::Ui, text: String, color: Color32) {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.add(egui::Label::new(RichText::new(&text).monospace().color(color)).truncate())
+        ui.add(egui::Label::new(RichText::new(&text).font(fonts::NUMBER).color(color)).truncate())
             .on_hover_text(text);
     });
 }
@@ -101,11 +101,10 @@ pub fn render_broker_overview(app: &mut DashboardApp, ui: &mut egui::Ui, snapsho
 
     let ctx = ui.ctx().clone();
     egui::Panel::top("brokers_overview").show(ui, |ui| {
-        ui.spacing_mut().interact_size.y = 22.0;
-        ui.spacing_mut().button_padding = egui::vec2(7.0, 3.0);
+        style::compact_controls(ui, 7.0);
         ui.spacing_mut().item_spacing.y = 3.0;
         ui.horizontal(|ui| {
-            ui.strong("ブローカー");
+            ui.label(RichText::new("ブローカー").font(fonts::emphasis()));
             ui.label(
                 RichText::new("A は Tick Candle の表示元  /  A・B は Quote Path で強調")
                     .small()
@@ -173,12 +172,12 @@ pub fn render_broker_overview(app: &mut DashboardApp, ui: &mut egui::Ui, snapsho
                         cell(ui, widths[index], |ui| {
                             if (4..=7).contains(&index) {
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    ui.label(RichText::new(*header).size(12.0).color(style::MUTED))
+                                    ui.label(RichText::new(*header).font(fonts::LEGEND).color(style::MUTED))
                                         .on_hover_text(if index == 7 { "最後の価格受信からの経過時間" } else { *header });
                                 });
                                 return;
                             }
-                            ui.label(RichText::new(*header).size(12.0).color(style::MUTED))
+                            ui.label(RichText::new(*header).font(fonts::LEGEND).color(style::MUTED))
                                 .on_hover_text(match index {
                                     0 => "ドラッグまたは矢印でローソク足を左から順に並べ替え",
                                     2 => "A は Tick Candle の表示元。A・B は Quote Path で強調",
@@ -233,7 +232,7 @@ pub fn render_broker_overview(app: &mut DashboardApp, ui: &mut egui::Ui, snapsho
                                     |ui| {
                                         // Draw the handle so it does not depend on symbol font coverage.
                                         let (rect, response) = ui.allocate_exact_size(
-                                            egui::vec2(16.0, 22.0),
+                                            egui::vec2(16.0, style::CONTROL_HEIGHT),
                                             egui::Sense::hover(),
                                         );
                                         for x in [-3.0, 3.0] {
@@ -281,14 +280,14 @@ pub fn render_broker_overview(app: &mut DashboardApp, ui: &mut egui::Ui, snapsho
                             cell(ui, widths[2], |ui| {
                                 if !visible { ui.disable(); }
                                 if ui
-                                    .selectable_label(app.selected_broker_a == id, "A")
+                                    .selectable_label(app.selected_broker_a == id, fonts::button("A", app.selected_broker_a == id))
                                     .on_hover_text("Tick Candle で表示し、Quote Path で強調")
                                     .clicked()
                                 {
                                     app.set_broker_a(id);
                                 }
                                 if ui
-                                    .selectable_label(app.selected_broker_b == id, "B")
+                                    .selectable_label(app.selected_broker_b == id, fonts::button("B", app.selected_broker_b == id))
                                     .on_hover_text("Quote Path で強調")
                                     .clicked()
                                 {
@@ -311,7 +310,7 @@ pub fn render_broker_overview(app: &mut DashboardApp, ui: &mut egui::Ui, snapsho
                                     if visible { color } else { style::MUTED },
                                 );
                                 ui.add(
-                                    egui::Label::new(RichText::new(&b.name).strong().color(
+                                    egui::Label::new(RichText::new(&b.name).font(fonts::LEGEND).color(
                                         if visible {
                                             Color32::WHITE
                                         } else {
@@ -383,10 +382,10 @@ pub fn render_broker_overview(app: &mut DashboardApp, ui: &mut egui::Ui, snapsho
                                     TerminalProcessStatus::NotFound => ("未設定", style::WARNING),
                                 };
                                 ui.menu_button(
-                                    RichText::new(format!("{label} ▾")).color(color),
+                                    (RichText::new(label).color(color), disclosure(false)),
                                     |ui| {
                                         let normal = app.mt5_non_minimized_broker == Some(id);
-                                        ui.strong(&b.name);
+                                        ui.label(RichText::new(&b.name).font(fonts::LEGEND));
                                         ui.label(if normal {
                                             "起動モード: 最大表示"
                                         } else if app.mt5_minimized {

@@ -4,8 +4,8 @@ use crate::core::models::UiSnapshot;
 use crate::ui::chart::broker_color_for_name;
 use crate::ui::dpi::{format_monitor_label, list_monitors};
 use crate::ui::settings::{ChartTimeZone, Mt5DisplayMonitor, UiState};
-use crate::ui::style;
-use egui::{vec2, Align, Color32, FontId, Frame, Layout, Margin, Rect, RichText, Stroke, Ui};
+use crate::ui::{fonts, style};
+use egui::{vec2, Align, Color32, Frame, Layout, Margin, Rect, RichText, Stroke, Ui};
 
 pub(super) struct Draft {
     state: UiState,
@@ -73,12 +73,6 @@ pub fn render_quick_settings(app: &mut DashboardApp, ctx: &egui::Context, snapsh
         .show(ctx, |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 0.0;
-            ui.style_mut()
-                .text_styles
-                .insert(egui::TextStyle::Body, FontId::proportional(12.0));
-            ui.style_mut()
-                .text_styles
-                .insert(egui::TextStyle::Monospace, FontId::monospace(11.0));
             Frame::new()
                 .fill(style::LOW)
                 .inner_margin(Margin::symmetric(14, 8))
@@ -90,7 +84,7 @@ pub fn render_quick_settings(app: &mut DashboardApp, ctx: &egui::Context, snapsh
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         glyph(ui, Icon::Tune);
-                        ui.label(RichText::new("設定").size(18.0).strong());
+                        ui.label(RichText::new("設定").font(fonts::heading()));
                         if width >= 550.0 {
                             ui.colored_label(style::OUTLINE, "すべての設定を一覧で管理");
                         }
@@ -122,8 +116,7 @@ pub fn render_quick_settings(app: &mut DashboardApp, ctx: &egui::Context, snapsh
             let mut matches = 0;
             Frame::new().inner_margin(12).show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
-                ui.spacing_mut().interact_size.y = 23.0;
-                ui.spacing_mut().button_padding = vec2(7.0, 3.0);
+                style::compact_controls(ui, 7.0);
                 egui::ScrollArea::vertical()
                     .id_salt("settings_body")
                     .max_height(scroll_height)
@@ -167,6 +160,20 @@ pub fn render_quick_settings(app: &mut DashboardApp, ctx: &egui::Context, snapsh
                 })
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        ui.menu_button(RichText::new("IBM Plex · OFL").small(), |ui| {
+                            ui.set_width(440.0);
+                            egui::ScrollArea::vertical()
+                                .max_height(310.0)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(include_str!(
+                                            "../../../assets/fonts/OFL.txt"
+                                        ))
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                });
+                        });
                         if !query.is_empty() {
                             ui.colored_label(style::MUTED, format!("{matches} 件が一致"));
                         }
@@ -232,7 +239,7 @@ fn card(ui: &mut Ui, icon: Icon, title: &str, wide: bool, content: impl FnOnce(&
             ui.spacing_mut().item_spacing = vec2(7.0, 6.0);
             ui.horizontal(|ui| {
                 glyph(ui, icon);
-                ui.label(RichText::new(title).size(16.0).strong());
+                ui.label(RichText::new(title).font(fonts::heading()));
             });
             ui.separator();
             content(ui);
@@ -262,7 +269,7 @@ fn check_row(ui: &mut Ui, label: &str, value: &mut bool) -> egui::Response {
         rect.left_center() + vec2(8.0, 0.0),
         egui::Align2::LEFT_CENTER,
         label,
-        FontId::proportional(12.0),
+        fonts::BODY,
         style::TEXT,
     );
     check_mark(ui, rect.right_center() - vec2(16.0, 0.0), *value);
@@ -293,6 +300,11 @@ fn check_mark(ui: &Ui, center: egui::Pos2, checked: bool) {
             Stroke::new(1.6, style::CANVAS),
         );
     }
+}
+
+fn choice<T: PartialEq>(ui: &mut Ui, current: &mut T, value: T, label: impl Into<String>) {
+    let label = fonts::button(label, *current == value);
+    ui.selectable_value(current, value, label);
 }
 
 fn display_settings(
@@ -369,7 +381,7 @@ fn display_settings(
                             rect.left_center() + vec2(44.0, 0.0),
                             egui::Align2::LEFT_CENTER,
                             &b.name,
-                            FontId::proportional(12.0),
+                            fonts::LEGEND,
                             style::TEXT,
                         );
                         response.on_hover_text(if checked && !can_hide {
@@ -387,8 +399,14 @@ fn display_settings(
         filter.item(ui, "時刻 日本時間 MT5 サーバー時間 JST", |ui| {
             ui.horizontal(|ui| {
                 ui.label("時刻");
-                ui.selectable_value(&mut state.chart_timezone, ChartTimeZone::Jst, "日本時間");
-                ui.selectable_value(
+                choice(
+                    ui,
+                    &mut state.chart_timezone,
+                    ChartTimeZone::Jst,
+                    "日本時間",
+                );
+                choice(
+                    ui,
                     &mut state.chart_timezone,
                     ChartTimeZone::Server,
                     "MT5 サーバー時間",
@@ -397,7 +415,7 @@ fn display_settings(
         });
     }
     ui.separator();
-    ui.label("ウィンドウ");
+    ui.label(RichText::new("ウィンドウ").font(fonts::emphasis()));
     filter.item(ui, "ウィンドウ 常に最前面に表示", |ui| {
         check_row(ui, "常に最前面に表示", &mut state.always_on_top);
     });
@@ -411,7 +429,11 @@ fn display_settings(
         &format!("ウィンドウ 画面サイズをリセット {size}"),
         |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(size).monospace().color(style::OUTLINE));
+                ui.label(
+                    RichText::new(size)
+                        .font(fonts::LEGEND)
+                        .color(style::OUTLINE),
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .button("画面サイズをリセット")
@@ -516,6 +538,12 @@ fn terminal_settings(
         );
     }
     ui.separator();
+    // The longer label is seven full-width glyphs. Share its measured
+    // width so both selectors align without forcing a second line.
+    let label_size = ui
+        .painter()
+        .layout_no_wrap("最大化する業者".into(), fonts::BODY, style::TEXT)
+        .size();
     let broker_text = state.mt5_non_minimized_broker.map_or_else(
         || "指定なし".to_owned(),
         |id| {
@@ -530,15 +558,16 @@ fn terminal_settings(
         &format!("MT5 最大化する業者 {broker_text}"),
         |ui| {
             ui.horizontal(|ui| {
-                ui.add_sized([88.0, 26.0], egui::Label::new("最大化する業者"));
+                ui.add_sized(label_size, egui::Label::new("最大化する業者"));
                 egui::ComboBox::from_id_salt("mt5_normal_broker_combo")
                     .width(ui.available_width())
                     .truncate()
                     .selected_text(broker_text)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut state.mt5_non_minimized_broker, None, "指定なし");
+                        choice(ui, &mut state.mt5_non_minimized_broker, None, "指定なし");
                         for b in &app.broker_configs {
-                            ui.selectable_value(
+                            choice(
+                                ui,
                                 &mut state.mt5_non_minimized_broker,
                                 Some(b.id),
                                 format!("{} (ID: {})", b.name, b.id),
@@ -566,25 +595,28 @@ fn terminal_settings(
         &format!("MT5 表示先 モニター {selected_monitor}"),
         |ui| {
             ui.horizontal(|ui| {
-                ui.add_sized([88.0, 26.0], egui::Label::new("表示先"));
+                ui.add_sized(label_size, egui::Label::new("表示先"));
                 egui::ComboBox::from_id_salt("mt5_display_monitor_combo")
                     .width(ui.available_width())
                     .truncate()
                     .selected_text(&selected_monitor)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(
+                        choice(
+                            ui,
                             &mut state.mt5_display_monitor,
                             Mt5DisplayMonitor::Primary,
                             "メインディスプレイ (固定)",
                         );
                         for (index, m) in monitors.iter().enumerate() {
-                            ui.selectable_value(
+                            choice(
+                                ui,
                                 &mut state.mt5_display_monitor,
                                 Mt5DisplayMonitor::Device(m.device_name.clone()),
                                 format_monitor_label(index, m, monitors),
                             );
                         }
-                        ui.selectable_value(
+                        choice(
+                            ui,
                             &mut state.mt5_display_monitor,
                             Mt5DisplayMonitor::Auto,
                             "自動 (MT5の前回位置)",
@@ -603,15 +635,10 @@ fn terminal_settings(
                     .terminal_manager
                     .get_exe_path(b.id)
                     .map_or_else(|| "未設定".to_string(), |p| p.display().to_string());
-                ui.strong(&b.name);
+                ui.label(RichText::new(&b.name).font(fonts::LEGEND));
                 ui.add(
-                    egui::Label::new(
-                        RichText::new(&path)
-                            .small()
-                            .monospace()
-                            .color(style::TEXT_LABEL),
-                    )
-                    .truncate(),
+                    egui::Label::new(RichText::new(&path).small().color(style::TEXT_LABEL))
+                        .truncate(),
                 )
                 .on_hover_text(path);
             }
@@ -643,26 +670,47 @@ fn shortcuts(ui: &mut Ui, trades: bool, filter: &mut Filter<'_>) {
                 .inner_margin(Margin::symmetric(8, 4))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().interact_size.y = 22.0;
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        let keys_width =
-                            keys.len() as f32 * 6.6 + if keys.contains('/') { 30.0 } else { 16.0 };
-                        let action_width = ui.available_width() - keys_width - 6.0;
-                        ui.allocate_ui(vec2(action_width, 22.0), |ui| {
+                        let gap = 4.0;
+                        ui.spacing_mut().item_spacing.x = gap;
+                        let measure = |s: &str| {
+                            ui.painter()
+                                .layout_no_wrap(s.to_owned(), fonts::LEGEND, style::TEXT)
+                                .size()
+                                .x
+                        };
+                        let keys_width: f32 = keys
+                            .split(" / ")
+                            .enumerate()
+                            .map(|(i, key)| {
+                                let separator = if i == 0 {
+                                    0.0
+                                } else {
+                                    measure("/") + 2.0 * gap
+                                };
+                                // Each keycap has a 7 pt margin and 1 pt stroke on each side.
+                                measure(key) + 16.0 + separator
+                            })
+                            .sum();
+                        let action_width = (ui.available_width() - keys_width - gap).max(0.0);
+                        ui.allocate_ui(vec2(action_width, style::CONTROL_HEIGHT), |ui| {
                             ui.add(egui::Label::new(action).wrap());
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             for (n, key) in keys.rsplit(" / ").enumerate() {
                                 if n > 0 {
-                                    ui.colored_label(style::OUTLINE, "/");
+                                    ui.label(
+                                        RichText::new("/")
+                                            .font(fonts::LEGEND)
+                                            .color(style::OUTLINE),
+                                    );
                                 }
                                 Frame::new()
                                     .fill(style::HIGH)
                                     .stroke(Stroke::new(1.0, style::BORDER))
                                     .corner_radius(6)
-                                    .inner_margin(Margin::symmetric(7, 3))
+                                    .inner_margin(Margin::symmetric(7, 1))
                                     .show(ui, |ui| {
-                                        ui.label(RichText::new(key).monospace());
+                                        ui.label(RichText::new(key).font(fonts::LEGEND));
                                     });
                             }
                         });

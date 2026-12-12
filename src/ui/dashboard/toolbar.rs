@@ -1,5 +1,5 @@
 //! View-specific controls shared by the upper and lower chart panes.
-use super::controls::{primary_button, segment, segments, Icon};
+use super::controls::{chart_tab, primary_button, segment, segments, Icon};
 use super::DashboardApp;
 use crate::core::models::UiSnapshot;
 use crate::ui::chart::{BottomMetric, ChartXAxisMode};
@@ -8,8 +8,8 @@ use crate::ui::settings::{
     VALID_CANDLE_FIXED_PIPS, VALID_TICK_CANDLE_BAR_WIDTHS,
 };
 use crate::ui::shared::broker_name;
-use crate::ui::style;
-use egui::{vec2, Align, ComboBox, Layout, RichText, Ui};
+use crate::ui::{fonts, style};
+use egui::{Align, ComboBox, Layout, RichText, Ui};
 
 pub fn top(app: &mut DashboardApp, ui: &mut Ui, snapshot: &UiSnapshot) {
     let compact = ui.available_width() < 910.0;
@@ -54,12 +54,17 @@ pub fn top(app: &mut DashboardApp, ui: &mut Ui, snapshot: &UiSnapshot) {
         ComboBox::from_id_salt("line_source")
             .width(if compact { 72.0 } else { 98.0 })
             .truncate()
-            .selected_text(RichText::new(name).color(if on { style::TEXT } else { style::MUTED }))
+            .selected_text(RichText::new(name).font(fonts::LEGEND).color(if on {
+                style::TEXT
+            } else {
+                style::MUTED
+            }))
             .show_ui(ui, |ui| {
                 ui.weak("現在値ラインの参照先");
                 for broker in &snapshot.broker_overviews {
+                    let selected = source == broker.broker_id;
                     if ui
-                        .selectable_label(source == broker.broker_id, &broker.name)
+                        .selectable_label(selected, fonts::button(&broker.name, selected))
                         .clicked()
                     {
                         app.set_candle_price_line_broker(Some(broker.broker_id));
@@ -71,13 +76,13 @@ pub fn top(app: &mut DashboardApp, ui: &mut Ui, snapshot: &UiSnapshot) {
             .on_hover_text(format!("現在値ラインの参照先  {name}"));
         scale_control(ui, app);
         if !compact {
-            ui.label(RichText::new("値幅").size(12.0).color(style::MUTED));
+            ui.label(RichText::new("値幅").color(style::MUTED));
         }
         if let Some(width) = bar_width(ui, app.candle_bar_width, &VALID_CANDLE_BAR_WIDTHS) {
             app.set_candle_bar_width(width);
         }
         if !compact {
-            ui.label(RichText::new("足幅").size(12.0).color(style::MUTED));
+            ui.label(RichText::new("足幅").color(style::MUTED));
         }
     });
 }
@@ -121,7 +126,7 @@ pub fn bottom(app: &mut DashboardApp, ui: &mut Ui) {
                 {
                     app.set_tick_candle_bar_width(width);
                 }
-                ui.label(RichText::new("足幅").size(12.0).color(style::MUTED));
+                ui.label(RichText::new("足幅").color(style::MUTED));
             });
         }
     }
@@ -156,18 +161,8 @@ fn candle_modes(app: &mut DashboardApp, ui: &mut Ui) {
     });
 }
 
-fn chart_tab(ui: &mut Ui, title: &str, active: bool, icon: Icon) -> egui::Response {
-    let response = segment(ui, &format!("       {title}  "), active, false);
-    icon.paint(
-        ui.painter(),
-        response.rect.left_center() + vec2(ui.spacing().button_padding.x + 7.0, 0.0),
-        if active { style::TEXT } else { style::MUTED },
-    );
-    response
-}
-
 fn price_toggle(ui: &mut Ui, on: bool) -> bool {
-    ui.add(primary_button("現在値線", on).min_size(vec2(62.0, 22.0)))
+    ui.add(primary_button("現在値線", on))
         .on_hover_text("現在値ラインと価格ラベルを切り替え")
         .clicked()
 }
@@ -195,8 +190,9 @@ fn bar_width(ui: &mut Ui, current: f32, widths: &[f32]) -> Option<f32> {
         .selected_text(format!("{current} px"))
         .show_ui(ui, |ui| {
             for &width in widths {
+                let selected = (current - width).abs() < 1e-4;
                 if ui
-                    .selectable_label((current - width).abs() < 1e-4, format!("{width} px"))
+                    .selectable_label(selected, fonts::button(format!("{width} px"), selected))
                     .clicked()
                 {
                     result = Some(width);
@@ -219,8 +215,9 @@ fn scale_control(ui: &mut Ui, app: &mut DashboardApp) {
         .selected_text(label)
         .show_ui(ui, |ui| {
             ui.weak("値幅");
+            let auto = app.candle_price_scale == CandlePriceScaleMode::Auto;
             if ui
-                .selectable_label(app.candle_price_scale == CandlePriceScaleMode::Auto, "自動")
+                .selectable_label(auto, fonts::button("自動", auto))
                 .clicked()
             {
                 app.set_candle_price_scale(CandlePriceScaleMode::Auto);
@@ -228,8 +225,9 @@ fn scale_control(ui: &mut Ui, app: &mut DashboardApp) {
             }
             for pips in VALID_CANDLE_FIXED_PIPS {
                 let mode = CandlePriceScaleMode::Fixed(pips);
+                let selected = app.candle_price_scale == mode;
                 if ui
-                    .selectable_label(app.candle_price_scale == mode, mode.label())
+                    .selectable_label(selected, fonts::button(mode.label(), selected))
                     .clicked()
                 {
                     app.set_candle_price_scale(mode);
@@ -243,8 +241,9 @@ fn scale_control(ui: &mut Ui, app: &mut DashboardApp) {
                     (CandleFollowCriteria::Median, "中央値"),
                     (CandleFollowCriteria::MarginEdge, "余白の端"),
                 ] {
+                    let selected = app.candle_follow_criteria == mode;
                     if ui
-                        .selectable_label(app.candle_follow_criteria == mode, label)
+                        .selectable_label(selected, fonts::button(label, selected))
                         .clicked()
                     {
                         app.set_candle_follow_criteria(mode);

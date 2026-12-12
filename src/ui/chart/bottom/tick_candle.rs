@@ -5,11 +5,12 @@
 //! and canceling bidirectional noise within the threshold.
 
 use super::super::common::{
-    chart_plot_rect, grid_steps, price_decimals_for_pip, CHART_HEADER_HEIGHT, STRIP_HEIGHT,
+    caption_left, chart_plot_rect, footer_y, grid_steps, legend_text, minute_width,
+    price_decimals_for_pip, price_label_y, CHART_HEADER_HEIGHT, PRICE_AXIS_WIDTH, STRIP_HEIGHT,
 };
 use super::super::theme::ChartTheme;
-use crate::ui::style;
-use egui::{Color32, FontId, Pos2, Rect, Stroke};
+use crate::ui::{fonts, style};
+use egui::{Color32, Pos2, Rect, Stroke};
 
 pub use crate::core::models::TickCandleBar;
 
@@ -147,14 +148,14 @@ pub fn draw_tick_candle_view(
             rect.min + egui::vec2(24.0, STRIP_HEIGHT * 0.5),
             egui::Align2::LEFT_CENTER,
             broker_name,
-            FontId::monospace(11.0),
+            fonts::LEGEND,
             style::TEXT,
         );
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
             format!("{broker_name}   ティックの受信待ち"),
-            FontId::proportional(14.0),
+            fonts::BODY,
             style::MUTED,
         );
         return;
@@ -250,10 +251,10 @@ pub fn draw_tick_candle_view(
     let latest = candles.last().unwrap();
     let bar = hovered_candle.map_or(latest, |(bar, _)| bar);
     let change = (bar.close - bar.open) / pip_size;
-    let details = if hovered_candle.is_some() {
+    let mut details = if hovered_candle.is_some() {
         let time = (bar.time_sec + offset_sec).rem_euclid(86400);
-        format!(
-            "{broker_name}  |  {:02}:{:02}:{:02}    O {:.p$}   H {:.p$}   L {:.p$}   C {:.p$}  ({change:+.1}p)",
+        let values = format!(
+            "{:02}:{:02}:{:02}  O {:.p$}  H {:.p$}  L {:.p$}  C {:.p$} ({change:+.1}p)",
             time / 3600,
             time / 60 % 60,
             time % 60,
@@ -262,21 +263,22 @@ pub fn draw_tick_candle_view(
             bar.low,
             bar.close,
             p = price_prec
-        )
+        );
+        legend_text(broker_name.to_owned(), &values, "", style::WARNING)
     } else {
-        format!("{broker_name} | Tick Candle [0.2p] | Visible: {}/{} bars | Curr 1m: {ongoing_block_count} bars | Close: {:.price_prec$} ({change:+.1}p)",
-            visible_candles.len(), candles.len(), bar.close)
+        let label = format!(
+            "{broker_name} | Tick Candle [0.2p] | Visible: {}/{} bars | Curr 1m: {ongoing_block_count} bars | Close:",
+            visible_candles.len(), candles.len(),
+        );
+        let values = format!("{:.price_prec$} ({change:+.1}p)", bar.close);
+        legend_text(label, &values, "", style::TEXT)
     };
-    painter.text(
-        rect.min + egui::vec2(24.0, STRIP_HEIGHT * 0.5),
-        egui::Align2::LEFT_CENTER,
-        details,
-        FontId::monospace(11.0),
-        if hovered_candle.is_some() {
-            style::WARNING
-        } else {
-            style::TEXT
-        },
+    details.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 32.0).max(0.0));
+    let galley = painter.layout_job(details);
+    painter.galley(
+        rect.min + egui::vec2(24.0, (STRIP_HEIGHT - galley.size().y) * 0.5),
+        galley,
+        style::TEXT,
     );
 
     // Horizontal grid lines & price labels on right margin
@@ -294,14 +296,17 @@ pub fn draw_tick_candle_view(
             Stroke::new(0.5_f32, theme.grid_color),
         );
 
-        if show_current_price && (price_to_y(latest.close) - y).abs() < 17.0 {
+        let y = price_label_y(plot_rect, y);
+        if show_current_price
+            && (price_label_y(plot_rect, price_to_y(latest.close)) - y).abs() < 17.0
+        {
             continue;
         }
         painter.text(
             Pos2::new(rect.right() - 10.0, y),
             egui::Align2::RIGHT_CENTER,
             format!("{p:.prec$}", prec = price_prec),
-            FontId::monospace(11.0),
+            fonts::NUMBER,
             style::TEXT_AXIS,
         );
     }
@@ -311,6 +316,7 @@ pub fn draw_tick_candle_view(
     let doji_color = Color32::from_rgb(180, 180, 190);
 
     // Render candles and 1-minute boundary lines from right to left
+    let time_width = minute_width(painter);
     let mut last_label_x = f32::INFINITY;
     for (i_from_end, candle) in candles.iter().rev().enumerate() {
         let center_x = right_edge - (i_from_end as f32) * step_x;
@@ -344,14 +350,15 @@ pub fn draw_tick_candle_view(
                     line_stroke,
                 );
 
-                let label_fits = last_label_x - line_x >= 50.0 && line_x > plot_rect.left() + 21.0;
+                let label_x = caption_left(plot_rect, line_x, time_width) + time_width * 0.5;
+                let label_fits = last_label_x - label_x >= time_width + 6.0;
                 if label_fits {
-                    last_label_x = line_x;
+                    last_label_x = label_x;
                     painter.text(
-                        Pos2::new(line_x, plot_rect.bottom() + 10.0),
+                        Pos2::new(label_x, footer_y(plot_rect)),
                         egui::Align2::CENTER_CENTER,
                         format!("{hrs:02}:{mins:02}"),
-                        FontId::monospace(11.0),
+                        fonts::NUMBER,
                         style::MUTED,
                     );
                 }
@@ -368,10 +375,10 @@ pub fn draw_tick_candle_view(
                         Color32::from_rgb(110, 145, 185) // Moderate (Muted)
                     };
                     painter.text(
-                        Pos2::new(line_x, plot_rect.top() + 8.0),
+                        Pos2::new(label_x, plot_rect.top() + 8.0),
                         egui::Align2::CENTER_CENTER,
                         format!("{bars_in_min}b"),
-                        FontId::monospace(10.0),
+                        fonts::SMALL,
                         badge_color,
                     );
                 }
@@ -435,8 +442,11 @@ pub fn draw_tick_candle_view(
             let norm_y = (pos.y - plot_rect.top()) / plot_rect.height();
             let hover_price = price_max - (norm_y as f64) * price_span;
             let hover_badge_rect = Rect::from_center_size(
-                Pos2::new(plot_rect.right() + 36.0, pos.y),
-                egui::Vec2::new(64.0, 17.0),
+                Pos2::new(
+                    plot_rect.right() + PRICE_AXIS_WIDTH * 0.5,
+                    price_label_y(plot_rect, pos.y),
+                ),
+                egui::vec2(PRICE_AXIS_WIDTH - 8.0, 17.0),
             );
             painter.rect_filled(hover_badge_rect, 2.0, Color32::from_rgb(30, 45, 65));
             painter.rect_stroke(
@@ -449,7 +459,7 @@ pub fn draw_tick_candle_view(
                 hover_badge_rect.center(),
                 egui::Align2::CENTER_CENTER,
                 format!("{hover_price:.prec$}", prec = price_prec),
-                FontId::monospace(11.0),
+                fonts::NUMBER,
                 Color32::from_rgb(180, 220, 255),
             );
         }
@@ -470,8 +480,11 @@ pub fn draw_tick_candle_view(
         );
 
         let badge_rect = Rect::from_center_size(
-            Pos2::new(plot_rect.right() + 36.0, cur_y),
-            egui::Vec2::new(64.0, 17.0),
+            Pos2::new(
+                plot_rect.right() + PRICE_AXIS_WIDTH * 0.5,
+                price_label_y(plot_rect, cur_y),
+            ),
+            egui::vec2(PRICE_AXIS_WIDTH - 8.0, 17.0),
         );
         painter.rect_filled(badge_rect, 2.0, Color32::from_rgb(45, 55, 75));
         painter.rect_stroke(
@@ -484,7 +497,7 @@ pub fn draw_tick_candle_view(
             badge_rect.center(),
             egui::Align2::CENTER_CENTER,
             format!("{:.prec$}", latest.close, prec = price_prec),
-            FontId::monospace(11.0),
+            fonts::NUMBER,
             Color32::from_rgb(255, 225, 80),
         );
     }

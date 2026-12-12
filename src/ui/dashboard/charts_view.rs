@@ -92,8 +92,7 @@ fn chart_pane(ui: &mut Ui, id: &str, pane: Rect, controls: impl FnOnce(&mut Ui))
     );
     let compact = bar.width() < 880.0;
     row.spacing_mut().item_spacing.x = if compact { 4.0 } else { 7.0 };
-    row.spacing_mut().button_padding = vec2(if compact { 4.0 } else { 6.0 }, 3.0);
-    row.spacing_mut().interact_size.y = 22.0;
+    style::compact_controls(&mut row, if compact { 4.0 } else { 6.0 });
     controls(&mut row);
     plot
 }

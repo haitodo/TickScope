@@ -1,6 +1,6 @@
 use super::common::{
-    chart_plot_rect, draw_chart_clock_badge, price_decimals_for_pip, resolve_chart_offset_ms,
-    PRICE_AXIS_WIDTH, STRIP_HEIGHT,
+    caption_left, chart_plot_rect, draw_chart_clock_badge, footer_y, legend_text, minute_width,
+    price_decimals_for_pip, price_label_y, resolve_chart_offset_ms, PRICE_AXIS_WIDTH, STRIP_HEIGHT,
 };
 use super::scale::{
     draw_clip_marker, extract_valid_quote_candidates_for_mode, resolve_candle_follow_scale,
@@ -9,6 +9,7 @@ use super::scale::{
 use super::theme::{broker_color_for_name, dim_candle_color, ChartTheme};
 use crate::core::models::{BrokerOverview, CandleView, Ohlc, PriceMode, ReplayTrade, SlotState};
 use crate::core::types::{BrokerId, MonoNs, UtcMs};
+use crate::ui::fonts;
 use crate::ui::settings::{CandleFollowCriteria, CandlePriceScaleMode, ChartTimeZone};
 use crate::ui::shared::broker_name;
 use egui::{Color32, Pos2, Rect, Stroke};
@@ -278,8 +279,12 @@ pub(crate) fn paint_candlesticks(
         (
             id,
             color.gamma_multiply(opacity),
-            format!("{name} [{id}]"),
-            crate::ui::style::TEXT.gamma_multiply(opacity),
+            legend_text(
+                format!("{name} [{id}]"),
+                "",
+                "",
+                crate::ui::style::TEXT.gamma_multiply(opacity),
+            ),
         )
     });
     let (clicked, header_height) =
@@ -297,7 +302,7 @@ pub(crate) fn paint_candlesticks(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 "ローソク足のデータ待ち",
-                egui::FontId::proportional(14.0),
+                fonts::BODY,
                 Color32::GRAY,
             );
             draw_chart_clock_badge(
@@ -346,7 +351,7 @@ pub(crate) fn paint_candlesticks(
             rect.center(),
             egui::Align2::CENTER_CENTER,
             "ブローカーのデータ待ち",
-            egui::FontId::proportional(14.0),
+            fonts::BODY,
             Color32::GRAY,
         );
         draw_chart_clock_badge(
@@ -457,7 +462,7 @@ pub(crate) fn paint_candlesticks(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
                     "ティックの受信待ち",
-                    egui::FontId::proportional(14.0),
+                    fonts::BODY,
                     Color32::GRAY,
                 );
                 return clicked;
@@ -519,7 +524,7 @@ pub(crate) fn paint_candlesticks(
         None
     };
     // Compare the final label positions, including the bottom margin above the clock.
-    let badge_y = |y: f32| y.min(plot_rect.bottom() - 9.0);
+    let badge_y = |y: f32| price_label_y(plot_rect, y);
     let current_label_y = line_price
         .map(price_to_y)
         .filter(|y| plot_rect.y_range().contains(*y))
@@ -535,7 +540,7 @@ pub(crate) fn paint_candlesticks(
             ],
             Stroke::new(1.0_f32, theme.grid_color),
         );
-        let label_y = y.min(plot_rect.bottom() - 7.0);
+        let label_y = price_label_y(plot_rect, y);
         if current_label_y.is_some_and(|cy| (cy - label_y).abs() < 17.0) {
             continue;
         }
@@ -543,7 +548,7 @@ pub(crate) fn paint_candlesticks(
             Pos2::new(rect.right() - 10.0, label_y),
             egui::Align2::RIGHT_CENTER,
             format!("{p:.price_decimals$}"),
-            egui::FontId::monospace(11.0),
+            fonts::NUMBER,
             crate::ui::style::TEXT_AXIS,
         );
     }
@@ -592,7 +597,7 @@ pub(crate) fn paint_candlesticks(
             ),
             egui::Align2::RIGHT_CENTER,
             format!("±{half_span_str} pip   {detail_str}"),
-            egui::FontId::monospace(11.0),
+            fonts::SMALL,
             crate::ui::style::TEXT_OVERLAY,
         );
     }
@@ -602,7 +607,7 @@ pub(crate) fn paint_candlesticks(
             rect.center(),
             egui::Align2::CENTER_CENTER,
             "表示期間のデータがありません。ブローカーの時差設定を確認してください。",
-            egui::FontId::proportional(13.0),
+            fonts::BODY,
             crate::ui::style::TEXT_FAINT,
         );
     }
@@ -616,7 +621,9 @@ pub(crate) fn paint_candlesticks(
         broker_overviews,
     );
 
-    // Draw minute-boundary vertical grid lines and timestamp markers
+    // Draw every boundary but omit captions that would touch a neighbour.
+    let time_width = minute_width(painter);
+    let mut next_caption_x = plot_rect.left() + time_width * 0.5;
     for i in start_idx..total_slots {
         let Some(slot_utc) = view.slot_starts.get(i) else {
             continue;
@@ -656,18 +663,20 @@ pub(crate) fn paint_candlesticks(
         );
 
         // Footer time caption if not too close to the borders
-        if slot_boundary_x >= plot_rect.left() + 24.0 && slot_boundary_x <= plot_rect.right() - 24.0
+        if slot_boundary_x >= next_caption_x
+            && slot_boundary_x <= plot_rect.right() - time_width * 0.5
         {
+            next_caption_x = slot_boundary_x + time_width + 6.0;
             let local_ms = slot_utc_ms + chart_offset_ms;
             let day_ms = local_ms.rem_euclid(86_400_000);
             let hrs = day_ms / 3_600_000;
             let mins = (day_ms % 3_600_000) / 60_000;
             let label = format!("{hrs:02}:{mins:02}");
             painter.text(
-                Pos2::new(slot_boundary_x, plot_rect.bottom() + 9.0),
+                Pos2::new(slot_boundary_x, footer_y(plot_rect)),
                 egui::Align2::CENTER_CENTER,
                 label,
-                egui::FontId::monospace(11.0),
+                fonts::NUMBER,
                 crate::ui::style::MUTED,
             );
         }
@@ -774,7 +783,7 @@ pub(crate) fn paint_candlesticks(
             let axis_right = rect.right();
             if axis_right > axis_left + 24.0 {
                 let full_price = format!("{price:.price_decimals$}");
-                let font_id = egui::FontId::monospace(11.0);
+                let font_id = fonts::NUMBER;
                 let galley = painter.layout_no_wrap(full_price, font_id, Color32::WHITE);
                 let text_w = galley.size().x;
                 let badge_w = (text_w + 12.0).clamp(64.0, 80.0);
@@ -823,7 +832,7 @@ pub(crate) fn paint_candlesticks(
             let axis_right = rect.right();
             if axis_right > axis_left + 24.0 {
                 let full_price = format!("{hover_price:.price_decimals$}");
-                let font_id = egui::FontId::monospace(11.0);
+                let font_id = fonts::NUMBER;
                 let galley = painter.layout_no_wrap(full_price, font_id, Color32::WHITE);
                 let text_w = galley.size().x;
                 let badge_w = (text_w + 12.0).clamp(64.0, 80.0);
@@ -911,11 +920,16 @@ pub(crate) fn paint_candlesticks(
                         let secs = (day_ms % 60_000) / 1_000;
                         let time_str = format!("{hrs:02}:{mins:02}:{secs:02}");
 
-                        let badge_cx =
-                            target_cx.clamp(rect.left() + 28.0, plot_rect.right() - 28.0);
+                        let time_label = painter.layout_no_wrap(
+                            time_str,
+                            fonts::NUMBER,
+                            Color32::from_rgb(180, 220, 255),
+                        );
+                        let width = time_label.size().x + 8.0;
+                        let left = caption_left(plot_rect, target_cx, width);
                         let time_badge_rect = Rect::from_center_size(
-                            Pos2::new(badge_cx, plot_rect.bottom() + 9.0),
-                            egui::vec2(52.0, 14.0),
+                            Pos2::new(left + width * 0.5, footer_y(plot_rect)),
+                            egui::vec2(width, super::common::CHART_FOOTER_HEIGHT - 2.0),
                         );
                         painter.rect_filled(time_badge_rect, 2.0, Color32::from_rgb(25, 35, 50));
                         painter.rect_stroke(
@@ -924,12 +938,10 @@ pub(crate) fn paint_candlesticks(
                             Stroke::new(1.0_f32, Color32::from_rgb(100, 180, 255)),
                             egui::StrokeKind::Middle,
                         );
-                        painter.text(
-                            time_badge_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            time_str,
-                            egui::FontId::monospace(9.5),
-                            Color32::from_rgb(180, 220, 255),
+                        painter.galley(
+                            time_badge_rect.center() - time_label.size() * 0.5,
+                            time_label,
+                            Color32::WHITE,
                         );
 
                         // 4. Header inspection info (OHLC for closest broker)
@@ -941,19 +953,24 @@ pub(crate) fn paint_candlesticks(
                         if let Some(ohlc) = slot_opt.and_then(|s| s.ohlc.as_ref()) {
                             let diff_pips = (ohlc.close - ohlc.open) / pip_size;
                             let header_info = format!(
-                                "{b_name}   {hrs:02}:{mins:02}:{secs:02}    O {:.prec$}   H {:.prec$}   L {:.prec$}   C {:.prec$} ({diff_pips:+.1}p)",
+                                "{hrs:02}:{mins:02}:{secs:02}  O {:.prec$}  H {:.prec$}  L {:.prec$}  C {:.prec$} ({diff_pips:+.1}p)",
                                 ohlc.open, ohlc.high, ohlc.low, ohlc.close,
                                 prec = price_decimals,
                             );
 
-                            let galley = painter.layout_no_wrap(
-                                header_info,
-                                egui::FontId::monospace(11.0),
-                                Color32::from_rgb(255, 215, 100), // Gold
+                            let mut job = legend_text(
+                                b_name.to_owned(),
+                                &header_info,
+                                "",
+                                Color32::from_rgb(255, 215, 100),
                             );
+                            job.wrap = egui::text::TextWrapping::truncate_at_width(
+                                (plot_rect.width() - 16.0).max(0.0),
+                            );
+                            let galley = painter.layout_job(job);
                             let bg_rect = Rect::from_min_size(
                                 Pos2::new(plot_rect.left() + 4.0, plot_rect.top() - 6.0),
-                                egui::vec2(galley.size().x + 8.0, 16.0),
+                                egui::vec2(galley.size().x + 8.0, STRIP_HEIGHT),
                             );
                             painter.rect_filled(
                                 bg_rect,
@@ -961,7 +978,7 @@ pub(crate) fn paint_candlesticks(
                                 Color32::from_rgba_unmultiplied(20, 30, 45, 220),
                             );
                             painter.galley(
-                                Pos2::new(bg_rect.left() + 4.0, bg_rect.top() + 1.0),
+                                bg_rect.center() - galley.size() * 0.5,
                                 galley,
                                 Color32::from_rgb(255, 215, 100),
                             );
@@ -1412,7 +1429,7 @@ fn draw_price_axis_position_badge(
         crate::ui::chart::theme::trade_tooltip_loss_bg()
     };
 
-    let font_id = egui::FontId::monospace(11.0);
+    let font_id = fonts::SMALL_NUMBER;
     let galley = painter.layout_no_wrap(text, font_id, Color32::WHITE);
     let text_w = galley.size().x;
     let badge_w = (text_w + 6.0).clamp(52.0, 84.0);
@@ -1496,7 +1513,7 @@ fn show_trade_tooltip(
         trade.side.as_str()
     };
 
-    ui.strong(format!("{}  #{}", symbol, trade.ticket));
+    ui.label(egui::RichText::new(format!("{}  #{}", symbol, trade.ticket)).font(fonts::emphasis()));
     ui.label(format!("{}  {:.2} lot", side, trade.volume));
     ui.separator();
     ui.label(format!(

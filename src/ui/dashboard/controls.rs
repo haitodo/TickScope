@@ -1,6 +1,6 @@
 //! Shared terminal controls. Geometry is in egui points so glyphs scale with the display.
-use crate::ui::style;
-use egui::{vec2, Button, Color32, Painter, Pos2, Rect, Response, RichText, Stroke, Ui};
+use crate::ui::{fonts, style};
+use egui::{vec2, Atom, Button, Color32, Painter, Pos2, Rect, Response, Stroke, Ui};
 
 #[derive(Clone, Copy)]
 pub(super) enum Icon {
@@ -17,6 +17,12 @@ pub(super) enum Icon {
 }
 
 impl Icon {
+    pub(super) fn atom(self, color: Color32) -> Atom<'static> {
+        Atom::paint(vec2(14.0, 14.0), move |ui, args| {
+            self.paint(ui.painter(), args.rect.center(), color);
+        })
+    }
+
     pub(super) fn paint(self, p: &Painter, center: Pos2, color: Color32) {
         let stroke = Stroke::new(1.35, color);
         let pt = |x, y| center + vec2(x, y);
@@ -116,23 +122,40 @@ impl Icon {
     }
 }
 
-pub(super) fn primary_button(text: &str, active: bool) -> Button<'static> {
-    let label = RichText::new(text).color(if active { style::CANVAS } else { style::TEXT });
+// Use a fixed cell for the disclosure mark, independent of Unicode coverage.
+pub(super) fn disclosure(open: bool) -> Atom<'static> {
+    Atom::paint(vec2(8.0, 8.0), move |ui, args| {
+        let c = args.rect.center();
+        let dy = if open { -2.0 } else { 2.0 };
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![c + vec2(-4.0, -dy), c + vec2(4.0, -dy), c + vec2(0.0, dy)],
+            style::MUTED,
+            Stroke::NONE,
+        ));
+    })
+}
+
+fn highlight(button: Button<'static>, active: bool) -> Button<'static> {
     if active {
-        Button::new(label).fill(style::TEXT).stroke(Stroke::NONE)
+        button.fill(style::TEXT).stroke(Stroke::NONE)
     } else {
-        Button::new(label)
+        button
     }
 }
 
+pub(super) fn primary_button(text: &str, active: bool) -> Button<'static> {
+    let color = if active { style::CANVAS } else { style::TEXT };
+    highlight(
+        Button::new(fonts::button(text, active).color(color)),
+        active,
+    )
+}
+
 pub(super) fn icon_button(ui: &mut Ui, icon: Icon, title: &str, active: bool) -> Response {
-    let response = ui.add(primary_button(&format!("      {title}"), active));
-    icon.paint(
-        ui.painter(),
-        response.rect.left_center() + vec2(12.0, 0.0),
-        if active { style::CANVAS } else { style::MUTED },
-    );
-    response
+    let color = if active { style::CANVAS } else { style::TEXT };
+    let icon = icon.atom(if active { style::CANVAS } else { style::MUTED });
+    let label = fonts::button(title, active).color(color);
+    ui.add(highlight(Button::new((icon, label)), active))
 }
 
 pub(super) fn segments(ui: &mut Ui, controls: impl FnOnce(&mut Ui)) {
@@ -143,22 +166,32 @@ pub(super) fn segments(ui: &mut Ui, controls: impl FnOnce(&mut Ui)) {
         .inner_margin(2)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            ui.spacing_mut().interact_size.y = 21.0;
             controls(ui);
         });
 }
 
 pub(super) fn segment(ui: &mut Ui, title: &str, active: bool, primary: bool) -> Response {
-    let button = if active && primary {
-        primary_button(title, true)
+    if active && primary {
+        return ui.add(primary_button(title, true));
+    }
+    let color = if active { style::TEXT } else { style::MUTED };
+    segment_button(
+        ui,
+        Button::new(fonts::button(title, active).color(color)),
+        active,
+    )
+}
+
+pub(super) fn chart_tab(ui: &mut Ui, title: &str, active: bool, icon: Icon) -> Response {
+    let color = if active { style::TEXT } else { style::MUTED };
+    let label = fonts::button(title, active).color(color);
+    segment_button(ui, Button::new((icon.atom(color), label)), active)
+}
+
+fn segment_button(ui: &mut Ui, button: Button<'_>, active: bool) -> Response {
+    ui.add(if active {
+        button.fill(style::HIGH).stroke(Stroke::NONE)
     } else {
-        let color = if active { style::TEXT } else { style::MUTED };
-        let button = Button::new(RichText::new(title).color(color));
-        if active {
-            button.fill(style::HIGH).stroke(Stroke::NONE)
-        } else {
-            button.frame_when_inactive(false)
-        }
-    };
-    ui.add(button)
+        button.frame_when_inactive(false)
+    })
 }

@@ -1,7 +1,9 @@
 use super::quote_path::ChartXAxisMode;
 use crate::core::models::BrokerOverview;
 use crate::core::types::{BrokerId, ConnectionState, FreshnessState, MonoNs, UtcMs};
+use crate::ui::fonts;
 use crate::ui::settings::ChartTimeDisplayMode;
+use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, Pos2, Rect, Stroke};
 
 pub(super) const STRIP_HEIGHT: f32 = 20.0;
@@ -94,19 +96,58 @@ pub(super) fn info_strip(painter: &egui::Painter, rect: Rect) {
     );
 }
 
-/// Lay out at most two rows, measuring the actual font (including CJK fallback).
+/// Align all time captions in the space already reserved for the footer.
+pub(super) fn footer_y(plot: Rect) -> f32 {
+    plot.bottom() + CHART_FOOTER_HEIGHT * 0.5
+}
+
+/// Centre a caption on its sample, keeping both ends inside the time axis.
+pub(super) fn caption_left(plot: Rect, center: f32, width: f32) -> f32 {
+    (center - width * 0.5)
+        .min(plot.right() - width)
+        .max(plot.left())
+}
+
+pub(super) fn minute_width(painter: &egui::Painter) -> f32 {
+    painter
+        .layout_no_wrap("00:00".into(), fonts::NUMBER, Color32::WHITE)
+        .size()
+        .x
+}
+
+pub(super) fn price_label_y(plot: Rect, y: f32) -> f32 {
+    // Keep the lower half of the price label clear of the time axis.
+    y.min(plot.bottom() - CHART_FOOTER_HEIGHT * 0.5)
+}
+
+/// Centre the shorter Mono line in the JP line. A bottom-aligned text
+/// section would drop the prices relative to the broker names.
+pub(super) fn legend_text(name: String, numbers: &str, suffix: &str, color: Color32) -> LayoutJob {
+    let mut job = LayoutJob::simple_singleline(name, fonts::LEGEND, color);
+    if !numbers.is_empty() {
+        let mut numeric = TextFormat::simple(fonts::NUMBER, color);
+        numeric.valign = egui::Align::Center;
+        job.append(numbers, 6.0, numeric);
+    }
+    if !suffix.is_empty() {
+        job.append(suffix, 5.0, TextFormat::simple(fonts::LEGEND, color));
+    }
+    job
+}
+
+/// Lay out at most two rows using the final advances of each text run.
 pub(super) fn draw_legend(
     painter: &egui::Painter,
     rect: Rect,
-    entries: impl Iterator<Item = (BrokerId, Color32, String, Color32)>,
+    entries: impl Iterator<Item = (BrokerId, Color32, LayoutJob)>,
     ui: Option<&egui::Ui>,
 ) -> (Option<BrokerId>, f32) {
     let mut clicked = None;
     let mut cursor = rect.min + egui::vec2(10.0, STRIP_HEIGHT * 0.5);
     let mut wrapped = false;
     let mut hidden = 0;
-    for (id, color, label, text_color) in entries {
-        let galley = painter.layout_no_wrap(label, egui::FontId::monospace(11.0), text_color);
+    for (id, color, label) in entries {
+        let galley = painter.layout_job(label);
         let width = galley.size().x + 12.0;
         if cursor.x + width > rect.right() - 38.0 {
             if wrapped || width > rect.width() - 48.0 {
@@ -143,7 +184,7 @@ pub(super) fn draw_legend(
         painter.galley(
             cursor + egui::vec2(9.0, -galley.size().y * 0.5),
             galley,
-            text_color,
+            Color32::WHITE,
         );
         cursor.x += width + 12.0;
     }
@@ -152,7 +193,7 @@ pub(super) fn draw_legend(
             rect.right_top() + egui::vec2(-6.0, STRIP_HEIGHT * 0.5),
             egui::Align2::RIGHT_CENTER,
             format!("+{hidden}"),
-            egui::FontId::monospace(11.0),
+            fonts::SMALL,
             crate::ui::style::MUTED,
         );
     }
@@ -166,8 +207,13 @@ fn legend_only_reserves_a_second_row_when_it_wraps() {
     crate::ui::test_support::run_headless(&ctx, egui::RawInput::default(), |ui| {
         let height = |width| {
             let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 180.0));
-            let entries =
-                (1..=3).map(|id| (id, Color32::RED, format!("Broker {id}"), Color32::WHITE));
+            let entries = (1..=3).map(|id| {
+                (
+                    id,
+                    Color32::RED,
+                    legend_text(format!("Broker {id}"), "", "", Color32::WHITE),
+                )
+            });
             draw_legend(ui.painter(), rect, entries, None).1
         };
         assert_eq!(height(800.0), CHART_HEADER_HEIGHT);
@@ -301,10 +347,11 @@ pub fn draw_chart_clock_badge(
         egui::StrokeKind::Middle,
     );
 
+    const PROGRESS_HEIGHT: f32 = 2.0;
     let bar_w = (badge_rect.width() * progress).clamp(0.0, badge_rect.width());
     if bar_w > 0.0 {
         let bar_rect = Rect::from_min_max(
-            Pos2::new(badge_rect.left(), badge_rect.bottom() - 2.0),
+            Pos2::new(badge_rect.left(), badge_rect.bottom() - PROGRESS_HEIGHT),
             Pos2::new(badge_rect.left() + bar_w, badge_rect.bottom()),
         );
         painter.rect_filled(bar_rect, 0.0, bar_color);
@@ -312,10 +359,10 @@ pub fn draw_chart_clock_badge(
 
     let time_text = format!("{hrs:02}:{mins:02}:{secs:02}");
     painter.text(
-        badge_rect.center() - egui::vec2(0.0, 1.0),
+        badge_rect.center() - egui::vec2(0.0, PROGRESS_HEIGHT * 0.5),
         egui::Align2::CENTER_CENTER,
         time_text,
-        egui::FontId::monospace(10.5),
+        fonts::NUMBER,
         text_color,
     );
 

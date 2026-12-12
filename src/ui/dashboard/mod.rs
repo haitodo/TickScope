@@ -10,7 +10,7 @@ use crate::core::ports::{ClockPort, SnapshotExchangePort};
 use crate::core::types::BrokerId;
 use crate::metrics::diagnostics::{DiagnosticStage, DiagnosticsHandle};
 use crate::ui::chart::{BottomMetric, ChartTheme, ChartXAxisMode, MarginEdgeLatchSide};
-use crate::ui::fonts::setup_fonts;
+use crate::ui::fonts::{self, setup_fonts};
 use crate::ui::settings::{
     save_ui_state, CandleFollowCriteria, CandlePriceMode, CandlePriceScaleMode, ChartTimeZone,
     Mt5DisplayMonitor, UiState, WindowGeometryState, DEFAULT_CANDLE_BAR_WIDTH,
@@ -964,7 +964,7 @@ impl DashboardApp {
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(&ctx, |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
-                    ui.label(RichText::new("起動中のMT5端末を終了しますか？").strong());
+                    ui.label(RichText::new("起動中のMT5端末を終了しますか？").font(fonts::emphasis()));
                     if running_names.is_empty() {
                         ui.label("現在起動中の対象MT5はありません。");
                     } else {
@@ -978,9 +978,9 @@ impl DashboardApp {
                     ui.horizontal(|ui| {
                         if ui
                             .button(
-                                RichText::new("⏹ 終了する")
+                                RichText::new("■ 終了する")
                                     .color(crate::ui::style::STATUS_ALERT)
-                                    .strong(),
+                                    .font(fonts::emphasis()),
                             )
                             .clicked()
                         {

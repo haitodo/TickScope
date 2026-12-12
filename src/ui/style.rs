@@ -1,4 +1,5 @@
-use egui::{Color32, Context, CornerRadius, FontId, Margin, Stroke, TextStyle, Vec2, Visuals};
+use super::fonts;
+use egui::{Color32, Context, CornerRadius, Margin, Stroke, TextStyle, Vec2, Visuals};
 
 pub const CANVAS: Color32 = Color32::from_rgb(17, 19, 24);
 pub const BACKGROUND: Color32 = Color32::from_rgb(12, 14, 19);
@@ -51,27 +52,30 @@ pub const INFO: Color32 = Color32::from_rgb(100, 220, 255); // start/stop counte
 pub const STATUS_ALERT: Color32 = Color32::from_rgb(255, 120, 120); // header: none live / stop
 pub const STATUS_ALERT_SOFT: Color32 = Color32::from_rgb(255, 140, 140); // running counter
 
+// At 13 pt Plex Sans JP occupies a 19.5 pt line. One point on either
+// side leaves the 22 pt minimum in control, including fractional DPI.
+pub const CONTROL_HEIGHT: f32 = 22.0;
+
+pub fn compact_controls(ui: &mut egui::Ui, horizontal_padding: f32) {
+    let spacing = ui.spacing_mut();
+    spacing.button_padding = Vec2::new(horizontal_padding, 1.0);
+    spacing.interact_size.y = CONTROL_HEIGHT;
+}
+
 /// Configure once per dashboard so every native control shares the chart palette.
 pub fn configure(ctx: &Context) {
     let mut style = (*ctx.global_style()).clone();
-    style
-        .text_styles
-        .insert(TextStyle::Body, FontId::proportional(13.0));
-    style
-        .text_styles
-        .insert(TextStyle::Button, FontId::proportional(12.0));
-    style
-        .text_styles
-        .insert(TextStyle::Small, FontId::proportional(11.0));
-    style
-        .text_styles
-        .insert(TextStyle::Heading, FontId::proportional(17.0));
-    style
-        .text_styles
-        .insert(TextStyle::Monospace, FontId::monospace(13.0));
-    style.spacing.item_spacing = Vec2::new(8.0, 7.0);
-    style.spacing.button_padding = Vec2::new(9.0, 5.0);
-    style.spacing.interact_size.y = 26.0;
+    style.text_styles.extend([
+        (TextStyle::Body, fonts::BODY),
+        (TextStyle::Button, fonts::BODY),
+        (TextStyle::Small, fonts::SMALL),
+        (TextStyle::Heading, fonts::heading()),
+        (TextStyle::Monospace, fonts::NUMBER),
+    ]);
+    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+    style.spacing.button_padding = Vec2::new(8.0, 2.0);
+    style.spacing.interact_size.y = 24.0;
+    style.spacing.icon_spacing = 5.0;
     style.spacing.window_margin = Margin::same(14);
     style.animation_time = 0.12;
 

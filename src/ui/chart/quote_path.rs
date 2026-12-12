@@ -1,10 +1,11 @@
 use super::common::{
-    chart_plot_rect, draw_legend, grid_steps, is_live, price_decimals_for_pip, x_axis_coordinate,
+    caption_left, chart_plot_rect, draw_legend, footer_y, grid_steps, is_live, legend_text,
+    price_decimals_for_pip, price_label_y, x_axis_coordinate,
 };
 use super::theme::{broker_color_for_name, dim_color, ChartTheme};
 use crate::core::models::{BrokerOverview, RealtimeQuotePoint};
 use crate::core::types::{BrokerId, ConnectionState, FreshnessState, MonoNs};
-use crate::ui::style;
+use crate::ui::{fonts, style};
 use egui::{Pos2, Rect, Stroke};
 use serde::{Deserialize, Serialize};
 
@@ -66,7 +67,7 @@ pub fn draw_realtime_quote_path_chart_with_visibility(
             rect.center(),
             egui::Align2::CENTER_CENTER,
             "気配値の受信待ち",
-            egui::FontId::proportional(14.0),
+            fonts::BODY,
             style::MUTED,
         );
         return;
@@ -118,12 +119,12 @@ pub fn draw_realtime_quote_path_chart_with_visibility(
                 |q| format!("{:.*}", price_decimals, q.mid),
             );
             let state = match broker.health.connection {
-                ConnectionState::Disconnected => "  切断",
-                ConnectionState::Connecting => "  接続中",
+                ConnectionState::Disconnected => "切断",
+                ConnectionState::Connecting => "接続中",
                 ConnectionState::Connected => match broker.health.data_freshness {
                     FreshnessState::Live => "",
-                    FreshnessState::Stale => "  遅延",
-                    FreshnessState::Unknown => "  待機",
+                    FreshnessState::Stale => "遅延",
+                    FreshnessState::Unknown => "待機",
                 },
             };
             let text = if !state.is_empty() {
@@ -136,8 +137,7 @@ pub fn draw_realtime_quote_path_chart_with_visibility(
             (
                 broker.broker_id,
                 broker_color_for_name(theme, Some(&broker.name), *index),
-                format!("{role}{}   {quote}{state}", broker.name),
-                text,
+                legend_text(format!("{role}{}", broker.name), &quote, state, text),
             )
         }),
         None,
@@ -163,10 +163,10 @@ pub fn draw_realtime_quote_path_chart_with_visibility(
             Stroke::new(1.0_f32, theme.grid_color),
         );
         painter.text(
-            Pos2::new(rect.right() - 10.0, y.min(plot_rect.bottom() - 7.0)),
+            Pos2::new(rect.right() - 10.0, price_label_y(plot_rect, y)),
             egui::Align2::RIGHT_CENTER,
             format!("{p:.price_decimals$}"),
-            egui::FontId::monospace(11.0),
+            fonts::NUMBER,
             crate::ui::style::TEXT_AXIS,
         );
     }
@@ -189,19 +189,19 @@ pub fn draw_realtime_quote_path_chart_with_visibility(
         last_offset = offset;
         let x = plot_rect.right() - plot_rect.width() * (offset as f64 / span) as f32;
         painter.vline(x, plot_rect.y_range(), Stroke::new(1.0, theme.grid_color));
-        painter.text(
-            Pos2::new(x.max(plot_rect.left() + 34.0), plot_rect.bottom() + 10.0),
-            egui::Align2::CENTER_CENTER,
-            format!("-{offset}{unit}"),
-            egui::FontId::monospace(10.5),
+        let label = painter.layout_no_wrap(format!("-{offset}{unit}"), fonts::NUMBER, style::MUTED);
+        let left = caption_left(plot_rect, x, label.size().x);
+        painter.galley(
+            Pos2::new(left, footer_y(plot_rect) - label.size().y * 0.5),
+            label,
             style::MUTED,
         );
     }
     painter.text(
-        Pos2::new(plot_rect.right(), plot_rect.bottom() + 10.0),
+        Pos2::new(plot_rect.right(), footer_y(plot_rect)),
         egui::Align2::RIGHT_CENTER,
         "現在",
-        egui::FontId::proportional(11.0),
+        fonts::LEGEND,
         style::TEXT_AXIS,
     );
 
