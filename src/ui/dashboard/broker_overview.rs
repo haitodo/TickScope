@@ -1,4 +1,7 @@
-use super::{controls::disclosure, DashboardApp};
+use super::{
+    controls::{disclosure, Icon},
+    DashboardApp,
+};
 use crate::core::models::{BrokerOverview, UiSnapshot};
 use crate::core::types::{BrokerId, ConnectionState, FreshnessState};
 use crate::runtime::TerminalProcessStatus;
@@ -130,9 +133,14 @@ pub fn render_broker_overview(
     let contents = |ui: &mut egui::Ui| {
         style::compact_controls(ui, 7.0);
         ui.spacing_mut().item_spacing.y = 3.0;
+        let mt5_summary = (!app.is_replay).then(|| app.mt5_target_summary());
+        let mt5_launching = !app.is_replay && app.is_mt5_launching();
+        let show_mt5_launch =
+            mt5_launching || mt5_summary.is_some_and(|summary| summary.stopped > 0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("ブローカー").font(fonts::emphasis()));
-            if ui.available_width() >= 440.0 {
+            let help_min_width = if show_mt5_launch { 560.0 } else { 440.0 };
+            if ui.available_width() >= help_min_width {
                 ui.label(
                     RichText::new("A は Tick Candle の表示元  /  A・B は Quote Path で強調")
                         .small()
@@ -176,6 +184,30 @@ pub fn render_broker_overview(
                         ui.close();
                     }
                 });
+                if show_mt5_launch {
+                    if mt5_launching {
+                        ui.add_enabled(
+                            false,
+                            egui::Button::new((
+                                Icon::Play.atom(style::TEXT_DISABLED),
+                                RichText::new("MT5起動中…").color(style::MUTED),
+                            )),
+                        )
+                        .on_disabled_hover_text("選択中の未起動MT5を起動しています…");
+                    } else if let Some(summary) = mt5_summary {
+                        let hover_text = app.mt5_launch_hover_text(summary.stopped);
+                        if ui
+                            .add(egui::Button::new((
+                                Icon::Play.atom(style::INFO),
+                                format!("MT5起動 ({})", summary.stopped),
+                            )))
+                            .on_hover_text(hover_text)
+                            .clicked()
+                        {
+                            app.launch_stopped_mt5_targets();
+                        }
+                    }
+                }
             });
         });
 
@@ -776,5 +808,61 @@ mod layout_tests {
             "Overview height must scale with broker count: h2={h2}, h8={h8}"
         );
         assert!(measure_height(50) < 400.0);
+    }
+
+    #[test]
+    fn popup_shows_mt5_launch_shortcut_only_when_stopped_targets_exist() {
+        let mut app = headless_app().with_show_broker_overview(true);
+        app.mt5_launch_targets = vec![1, 2];
+        app.terminal_manager
+            .set_status_for_test(1, TerminalProcessStatus::Stopped);
+        app.terminal_manager
+            .set_status_for_test(2, TerminalProcessStatus::Stopped);
+
+        let ctx = egui::Context::default();
+        crate::ui::fonts::setup_fonts(&ctx);
+        style::configure(&ctx);
+        let mut snapshot = UiSnapshot::default();
+        for id in [1, 2] {
+            snapshot.broker_overviews.push(BrokerOverview {
+                broker_id: id,
+                name: format!("Broker {id}"),
+                ..Default::default()
+            });
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 500.0),
+            )),
+            ..Default::default()
+        };
+        let _ = run_headless(&ctx, input.clone(), |ui| {
+            render_list(&mut app, ui, &snapshot);
+        });
+        let out = run_headless(&ctx, input.clone(), |ui| {
+            render_list(&mut app, ui, &snapshot);
+        });
+        let has_launch = out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.job.text.trim() == "MT5起動 (2)",
+            _ => false,
+        });
+        assert!(has_launch, "expected MT5 launch shortcut in broker popup");
+
+        app.terminal_manager
+            .set_status_for_test(1, TerminalProcessStatus::Running { pid: 10 });
+        app.terminal_manager
+            .set_status_for_test(2, TerminalProcessStatus::Running { pid: 11 });
+        let out = run_headless(&ctx, input, |ui| {
+            render_list(&mut app, ui, &snapshot);
+        });
+        let has_launch = out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.job.text.contains("MT5起動"),
+            _ => false,
+        });
+        assert!(
+            !has_launch,
+            "launch shortcut should hide once all targets run"
+        );
     }
 }

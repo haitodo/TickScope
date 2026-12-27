@@ -23,7 +23,17 @@ use egui::RichText;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const MT5_LAUNCH_COOLDOWN: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Mt5TargetSummary {
+    pub(crate) total: usize,
+    pub(crate) running: usize,
+    pub(crate) stopped: usize,
+    pub(crate) not_found: usize,
+}
 
 pub type PairSelectionHandler = Arc<dyn Fn((BrokerId, BrokerId)) + Send + Sync>;
 
@@ -109,6 +119,7 @@ pub struct DashboardApp {
     pub(crate) mt5_display_monitor: Mt5DisplayMonitor,
     pub(crate) always_on_top: bool,
     pub(crate) show_mt5_stop_confirm_modal: bool,
+    pub(crate) mt5_launch_cooldown_until: Option<Instant>,
     pub(crate) terminal_manager: crate::runtime::TerminalManager,
     #[cfg(windows)]
     pub(crate) oanda_auto_login: Option<crate::runtime::oanda_otp::OandaAutoLogin>,
@@ -186,6 +197,7 @@ impl DashboardApp {
             mt5_display_monitor: Mt5DisplayMonitor::default(),
             always_on_top: true,
             show_mt5_stop_confirm_modal: false,
+            mt5_launch_cooldown_until: None,
             terminal_manager: crate::runtime::TerminalManager::new(),
             #[cfg(windows)]
             oanda_auto_login: None,
@@ -319,6 +331,100 @@ impl DashboardApp {
         self.mt5_launch_targets = all_ids.to_vec();
         self.mt5_launch_targets.sort_unstable();
         self.state_dirty = true;
+    }
+
+    #[must_use]
+    pub(crate) fn mt5_target_summary(&self) -> Mt5TargetSummary {
+        use crate::runtime::TerminalProcessStatus;
+
+        let mut running = 0;
+        let mut stopped = 0;
+        let mut not_found = 0;
+        for &id in &self.mt5_launch_targets {
+            match self.terminal_manager.get_status(id) {
+                TerminalProcessStatus::Running { .. } => running += 1,
+                TerminalProcessStatus::Stopped => stopped += 1,
+                TerminalProcessStatus::NotFound => not_found += 1,
+            }
+        }
+        Mt5TargetSummary {
+            total: self.mt5_launch_targets.len(),
+            running,
+            stopped,
+            not_found,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn is_mt5_launching(&self) -> bool {
+        self.mt5_launch_cooldown_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    #[must_use]
+    pub(crate) fn mt5_launch_hover_text(&self, stopped_count: usize) -> String {
+        let normal_broker_name = self.mt5_non_minimized_broker.and_then(|id| {
+            self.broker_configs
+                .iter()
+                .find(|b| b.id == id)
+                .map(|b| b.name.as_str())
+        });
+        let minimized = if self.mt5_minimized {
+            "オン"
+        } else {
+            "オフ"
+        };
+        match normal_broker_name {
+            Some(name) => format!(
+                "選択中の未起動MT5（{stopped_count}台）を一括起動します（「{name}」は最大表示、他は最小化: {minimized}）"
+            ),
+            None => format!(
+                "選択中の未起動MT5（{stopped_count}台）を一括起動します（最小化: {minimized}）"
+            ),
+        }
+    }
+
+    pub(crate) fn launch_stopped_mt5_targets(&mut self) -> usize {
+        use crate::runtime::TerminalProcessStatus;
+
+        if self.is_mt5_launching() {
+            return 0;
+        }
+        let stopped_targets: Vec<BrokerId> = self
+            .mt5_launch_targets
+            .iter()
+            .copied()
+            .filter(|&id| {
+                matches!(
+                    self.terminal_manager.get_status(id),
+                    TerminalProcessStatus::Stopped
+                )
+            })
+            .collect();
+        if stopped_targets.is_empty() {
+            return 0;
+        }
+        let results = self
+            .terminal_manager
+            .launch_multiple_with_normal_on_monitor(
+                &stopped_targets,
+                self.mt5_non_minimized_broker,
+                self.mt5_minimized,
+                &self.mt5_display_monitor,
+            );
+        let mut launched_count = 0;
+        for (broker_id, result) in results {
+            match result {
+                Ok(_) => launched_count += 1,
+                Err(err) => log::warn!("Failed to launch MT5 for broker {broker_id}: {err}"),
+            }
+        }
+        if launched_count > 0 {
+            self.mt5_launch_cooldown_until = Some(Instant::now() + MT5_LAUNCH_COOLDOWN);
+        }
+        self.terminal_manager
+            .request_async_refresh(&self.broker_configs, &self.discovered_terminals);
+        launched_count
     }
 
     #[must_use]

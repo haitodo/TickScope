@@ -14,6 +14,7 @@ pub(super) enum Icon {
     Keyboard,
     Search,
     Close,
+    Play,
 }
 
 impl Icon {
@@ -118,8 +119,21 @@ impl Icon {
                 line(pt(-5.0, -5.0), pt(5.0, 5.0));
                 line(pt(-5.0, 5.0), pt(5.0, -5.0));
             }
+            Self::Play => {
+                p.add(egui::Shape::convex_polygon(
+                    vec![pt(-3.5, -4.5), pt(5.0, 0.0), pt(-3.5, 4.5)],
+                    color,
+                    Stroke::NONE,
+                ));
+            }
         }
     }
+}
+
+pub(super) fn status_dot(color: Color32) -> Atom<'static> {
+    Atom::paint(vec2(8.0, 8.0), move |ui, args| {
+        ui.painter().circle_filled(args.rect.center(), 4.0, color);
+    })
 }
 
 // Use a fixed cell for the disclosure mark, independent of Unicode coverage.

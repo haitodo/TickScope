@@ -387,6 +387,15 @@ impl TerminalManager {
             .unwrap_or(TerminalProcessStatus::NotFound)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_status_for_test(
+        &mut self,
+        broker_id: BrokerId,
+        status: TerminalProcessStatus,
+    ) {
+        self.status_cache.insert(broker_id, status);
+    }
+
     #[must_use]
     pub fn get_exe_path(&self, broker_id: BrokerId) -> Option<&PathBuf> {
         self.broker_terminals

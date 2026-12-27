@@ -51,6 +51,50 @@ fn rendered_controls_stay_clickable_and_leave_room_for_dragging() {
 }
 
 #[test]
+fn split_mt5_launch_button_stays_clickable_and_preserves_drag_area_at_min_width() {
+    use crate::runtime::TerminalProcessStatus;
+
+    let ctx = egui::Context::default();
+    let mut app = headless_app();
+    app.mt5_launch_targets = vec![1, 2, 3];
+    for id in [1, 2, 3] {
+        app.terminal_manager
+            .set_status_for_test(id, TerminalProcessStatus::Stopped);
+    }
+    let input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 500.0))),
+        ..Default::default()
+    };
+    let _ = run_headless(&ctx, input.clone(), |ui| app.render_ui(ui));
+    let out = run_headless(&ctx, input, |ui| app.render_ui(ui));
+    let layout = CAPTION.get().unwrap();
+    let size = RECT {
+        right: 800,
+        bottom: 500,
+        ..Default::default()
+    };
+    let hit = |x, y| layout.hit(POINT { x, y }, size, false);
+
+    let launch_rect = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(text)
+                if text.pos.y < layout.height && text.galley.text().trim() == "MT5起動 (3)" =>
+            {
+                Some(Rect::from_min_size(text.pos, text.galley.size()))
+            }
+            _ => None,
+        })
+        .expect("split MT5 launch button should render");
+
+    assert!(launch_rect.right() < 800.0 - BUTTONS_WIDTH);
+    assert_eq!(hit(launch_rect.center().x as i32, 16), HTCLIENT);
+    assert_eq!(hit((launch_rect.right() + 18.0) as i32, 16), HTCLIENT);
+    assert_eq!(hit(335, 16), HTCAPTION);
+}
+
+#[test]
 fn windows_hit_targets_scale_with_the_display() {
     assert_eq!(button_command(HTMAXBUTTON, true), Some(SC_RESTORE));
     for scale in [1.0, 1.25, 1.5, 2.0] {
