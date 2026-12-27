@@ -52,8 +52,8 @@ pub const INFO: Color32 = Color32::from_rgb(100, 220, 255); // start/stop counte
 pub const STATUS_ALERT: Color32 = Color32::from_rgb(255, 120, 120); // header: none live / stop
 pub const STATUS_ALERT_SOFT: Color32 = Color32::from_rgb(255, 140, 140); // running counter
 
-// At 13 pt Plex Sans JP occupies a 19.5 pt line. One point on either
-// side leaves the 22 pt minimum in control, including fractional DPI.
+// 22 pt minimum comfortably holds 13 pt UI text (Noto Sans JP / Yu Gothic UI)
+// with vertical breathing room across DPI scales.
 pub const CONTROL_HEIGHT: f32 = 22.0;
 
 pub fn compact_controls(ui: &mut egui::Ui, horizontal_padding: f32) {

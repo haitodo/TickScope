@@ -160,20 +160,6 @@ pub fn render_quick_settings(app: &mut DashboardApp, ctx: &egui::Context, snapsh
                 })
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.menu_button(RichText::new("IBM Plex · OFL").small(), |ui| {
-                            ui.set_width(440.0);
-                            egui::ScrollArea::vertical()
-                                .max_height(310.0)
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Label::new(include_str!(
-                                            "../../../assets/fonts/OFL.txt"
-                                        ))
-                                        .wrap()
-                                        .selectable(true),
-                                    );
-                                });
-                        });
                         if !query.is_empty() {
                             ui.colored_label(style::MUTED, format!("{matches} 件が一致"));
                         }
