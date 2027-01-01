@@ -1,6 +1,6 @@
 //! Abstract ports and sinks for inter-module communication.
 
-use super::models::UiSnapshot;
+use super::models::{PriceMode, UiSnapshot};
 use super::types::{BrokerId, ClockReading, Diagnostic, HealthState, LogRecord, MonoNs};
 use crate::protocol::IngressItem;
 use std::sync::Arc;
@@ -79,8 +79,57 @@ pub trait LogSinkPort: Send + Sync {
     fn flush(&self) -> Result<(), String>;
 }
 
+/// Active UI view demand reported to the snapshot publisher so background snapshots
+/// only materialize currently visible series and pause when the window is minimized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiProjectionDemand {
+    /// When `true` (initial state before the UI binds), materialize every view.
+    pub all_views: bool,
+    /// `Some((timeframe_ms, price_mode))` when the upper candlestick chart is active.
+    pub candle_request: Option<(i64, PriceMode)>,
+    /// Whether either upper or lower pane is displaying the Realtime Quote Path.
+    pub needs_quote_path: bool,
+    /// `Some(broker_id)` when the lower pane is displaying Tick Candle for `broker_id`.
+    pub tick_candle_broker: Option<BrokerId>,
+    /// `true` while the native window is minimized / iconic.
+    pub window_minimized: bool,
+}
+
+impl UiProjectionDemand {
+    #[must_use]
+    pub const fn all() -> Self {
+        Self {
+            all_views: true,
+            candle_request: None,
+            needs_quote_path: true,
+            tick_candle_broker: None,
+            window_minimized: false,
+        }
+    }
+}
+
+impl Default for UiProjectionDemand {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
 pub trait SnapshotExchangePort: Send + Sync {
     fn publish(&self, snapshot: Arc<UiSnapshot>);
     fn load_latest(&self) -> Arc<UiSnapshot>;
     fn register_repaint_signal(&self, _signal: Arc<dyn Fn() + Send + Sync>) {}
+    fn update_ui_demand(&self, _demand: UiProjectionDemand) {}
+    fn ui_demand(&self) -> UiProjectionDemand {
+        UiProjectionDemand::all()
+    }
+    fn register_demand_wake_signal(&self, _signal: Arc<dyn Fn() + Send + Sync>) {}
+    fn register_immediate_snapshot_provider(
+        &self,
+        _provider: Arc<dyn Fn(UiProjectionDemand) -> Arc<UiSnapshot> + Send + Sync>,
+    ) {
+    }
+    fn request_immediate_snapshot(&self, demand: UiProjectionDemand) -> Option<Arc<UiSnapshot>> {
+        self.update_ui_demand(demand);
+        None
+    }
 }

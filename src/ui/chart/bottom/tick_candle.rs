@@ -11,8 +11,91 @@ use super::super::common::{
 use super::super::theme::ChartTheme;
 use crate::ui::{fonts, style};
 use egui::{Color32, Pos2, Rect, Stroke};
+use std::cell::RefCell;
+use std::sync::Arc;
 
 pub use crate::core::models::TickCandleBar;
+
+const STATIC_TICK_CANDLE_CACHE_SLOTS: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StaticTickCandleKey {
+    plot_min_bits: [u32; 2],
+    plot_max_bits: [u32; 2],
+    ppp_bits: u32,
+    price_min_bits: u64,
+    price_max_bits: u64,
+    candle_width_bits: u32,
+    step_x_bits: u32,
+    time_width_bits: u32,
+    offset_sec: i64,
+    total_candles: usize,
+    visible_count: usize,
+    latest_is_minute_changed: bool,
+    content_hash: u64,
+}
+
+#[derive(Clone, Copy)]
+struct TickBoundaryCaption {
+    label_x: f32,
+    hrs: u8,
+    mins: u8,
+    bars_in_min: Option<usize>,
+}
+
+#[derive(Clone)]
+struct StaticTickCandleEntry {
+    key: StaticTickCandleKey,
+    mesh: Arc<egui::Mesh>,
+    captions: Arc<Vec<TickBoundaryCaption>>,
+}
+
+thread_local! {
+    static STATIC_TICK_CANDLE_CACHE: RefCell<Vec<StaticTickCandleEntry>> =
+        RefCell::new(Vec::with_capacity(STATIC_TICK_CANDLE_CACHE_SLOTS));
+}
+
+#[inline]
+fn fnv_mix_tc(mut hash: u64, val: u64) -> u64 {
+    hash ^= val;
+    hash.wrapping_mul(0x0000_0100_0000_01B3)
+}
+
+#[inline]
+fn snap_band(center: f32, thickness_pt: f32, ppp: f32) -> (f32, f32) {
+    let px = 1.0 / ppp;
+    let start = ((center - thickness_pt * 0.5) * ppp).round() / ppp;
+    let span = ((thickness_pt * ppp).round() / ppp).max(px);
+    (start, start + span)
+}
+
+#[inline]
+fn append_tick_candle_bar(
+    mesh: &mut egui::Mesh,
+    ppp: f32,
+    center_x: f32,
+    half_w: f32,
+    y_open: f32,
+    y_close: f32,
+    body_color: Color32,
+) {
+    let px = 1.0 / ppp;
+    let left = ((center_x - half_w) * ppp).round() / ppp;
+    let right = (((center_x + half_w) * ppp).round() / ppp).max(left + px);
+    let top_body = y_open.min(y_close);
+    let bottom_body = y_open.max(y_close);
+    let (y0, y1) = if (bottom_body - top_body).abs() < 1.0 {
+        snap_band(y_open, 1.0, ppp)
+    } else {
+        let t = (top_body * ppp).round() / ppp;
+        let b = ((bottom_body * ppp).round() / ppp).max(t + px);
+        (t, b)
+    };
+    mesh.add_colored_rect(
+        Rect::from_min_max(Pos2::new(left, y0), Pos2::new(right, y1)),
+        body_color,
+    );
+}
 
 /// Generate noise-cancelled tick candles from a sequence of raw `(price, time_sec)` tuples.
 ///
@@ -172,7 +255,6 @@ pub fn draw_tick_candle_view(
     } else {
         (candle_width * 0.4).clamp(1.5, 4.0)
     };
-    let rounding = if candle_width <= 2.0 { 0.0 } else { 1.0 };
     let step_x = candle_width + candle_spacing;
     let right_edge = plot_rect.right() - 8.0;
 
@@ -281,22 +363,13 @@ pub fn draw_tick_candle_view(
         style::TEXT,
     );
 
-    // Horizontal grid lines & price labels on right margin
+    // Horizontal grid price labels on right margin (grid lines themselves batch into the plot Mesh)
+    let ppp = painter.ctx().pixels_per_point().max(1.0);
     let num_grid_lines = grid_steps(plot_rect, 4);
     for i in 0..=num_grid_lines {
         let ratio = i as f64 / num_grid_lines as f64;
         let p = price_min + ratio * price_span;
-        let y = price_to_y(p);
-
-        painter.line_segment(
-            [
-                Pos2::new(plot_rect.left(), y),
-                Pos2::new(plot_rect.right(), y),
-            ],
-            Stroke::new(0.5_f32, theme.grid_color),
-        );
-
-        let y = price_label_y(plot_rect, y);
+        let y = price_label_y(plot_rect, price_to_y(p));
         if show_current_price
             && (price_label_y(plot_rect, price_to_y(latest.close)) - y).abs() < 17.0
         {
@@ -314,109 +387,242 @@ pub fn draw_tick_candle_view(
     let bull_color = super::super::theme::COLOR_OANDA;
     let bear_color = super::super::theme::COLOR_TRADEVIEW;
     let doji_color = Color32::from_rgb(180, 180, 190);
-
-    // Render candles and 1-minute boundary lines from right to left
+    let half_w = candle_width * 0.5;
     let time_width = minute_width(painter);
-    let mut last_label_x = f32::INFINITY;
-    for (i_from_end, candle) in candles.iter().rev().enumerate() {
-        let center_x = right_edge - (i_from_end as f32) * step_x;
-        if center_x < plot_rect.left() - candle_width {
-            break; // Past left boundary
-        }
+    let plot_painter = painter.with_clip_rect(plot_rect);
 
-        // 1-minute boundary line & timestamp caption
-        // Positioned cleanly in the gap BETWEEN the previous candle and the new minute candle
-        if candle.is_minute_changed {
-            let bars_in_min = (i_from_end + 1 < candles.len()).then(&mut minute_size);
-            let line_x = center_x - step_x * 0.5;
+    // 1. Evaluate the live rightmost bar (i_from_end == 0) first so `minute_size` and
+    //    `last_label_x` advance identically whether historical bars hit cache or rebuild.
+    let mut dynamic_mesh = egui::Mesh::default();
+    dynamic_mesh.vertices.reserve(8);
+    dynamic_mesh.indices.reserve(12);
+    let mut dynamic_caption: Option<TickBoundaryCaption> = None;
+    let mut initial_last_label_x = f32::INFINITY;
+
+    if right_edge >= plot_rect.left() - candle_width {
+        if latest.is_minute_changed {
+            let bars_in_min = (1 < candles.len()).then(&mut minute_size);
+            let line_x = right_edge - step_x * 0.5;
             if line_x >= plot_rect.left() && line_x <= plot_rect.right() {
-                let day_sec = (candle.time_sec + offset_sec).rem_euclid(86400);
-                let hrs = day_sec / 3600;
-                let mins = (day_sec % 3600) / 60;
-                let is_hour_start = mins == 0;
-
-                let line_stroke = if is_hour_start {
-                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(140, 200, 255, 120))
+                let day_sec = (latest.time_sec + offset_sec).rem_euclid(86400);
+                let hrs = (day_sec / 3600) as u8;
+                let mins = ((day_sec % 3600) / 60) as u8;
+                let line_color = if mins == 0 {
+                    Color32::from_rgba_unmultiplied(140, 200, 255, 120)
                 } else {
-                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(80, 140, 220, 60))
+                    Color32::from_rgba_unmultiplied(80, 140, 220, 60)
                 };
-
-                // Vertical delimiter line (in the gap, never piercing through candle bodies)
-                painter.line_segment(
-                    [
-                        Pos2::new(line_x, plot_rect.top()),
-                        Pos2::new(line_x, plot_rect.bottom()),
-                    ],
-                    line_stroke,
+                let (x0, x1) = snap_band(line_x, 1.0, ppp);
+                dynamic_mesh.add_colored_rect(
+                    Rect::from_min_max(
+                        Pos2::new(x0, plot_rect.top()),
+                        Pos2::new(x1, plot_rect.bottom()),
+                    ),
+                    line_color,
                 );
-
                 let label_x = caption_left(plot_rect, line_x, time_width) + time_width * 0.5;
-                let label_fits = last_label_x - label_x >= time_width + 6.0;
-                if label_fits {
-                    last_label_x = label_x;
-                    painter.text(
-                        Pos2::new(label_x, footer_y(plot_rect)),
-                        egui::Align2::CENTER_CENTER,
-                        format!("{hrs:02}:{mins:02}"),
-                        fonts::NUMBER,
-                        style::MUTED,
-                    );
-                }
-
-                // Volatility / Activity badge at top of the boundary (number of bars formed in completed minute)
-                if let Some(bars_in_min) =
-                    bars_in_min.filter(|_| label_fits && plot_rect.height() >= 85.0)
-                {
-                    let badge_color = if bars_in_min >= 20 {
-                        Color32::from_rgb(255, 190, 60) // High Volatility (Gold)
-                    } else if bars_in_min >= 10 {
-                        Color32::from_rgb(140, 210, 160) // Active (Green)
-                    } else {
-                        Color32::from_rgb(110, 145, 185) // Moderate (Muted)
-                    };
-                    painter.text(
-                        Pos2::new(label_x, plot_rect.top() + 8.0),
-                        egui::Align2::CENTER_CENTER,
-                        format!("{bars_in_min}b"),
-                        fonts::SMALL,
-                        badge_color,
-                    );
+                if initial_last_label_x - label_x >= time_width + 6.0 {
+                    initial_last_label_x = label_x;
+                    dynamic_caption = Some(TickBoundaryCaption {
+                        label_x,
+                        hrs,
+                        mins,
+                        bars_in_min,
+                    });
                 }
             }
         }
 
-        let y_open = price_to_y(candle.open);
-        let y_close = price_to_y(candle.close);
-
-        let body_color = if candle.is_bull() {
+        let latest_color = if latest.is_bull() {
             bull_color
-        } else if candle.is_bear() {
+        } else if latest.is_bear() {
             bear_color
         } else {
             doji_color
         };
+        append_tick_candle_bar(
+            &mut dynamic_mesh,
+            ppp,
+            right_edge,
+            half_w,
+            price_to_y(latest.open),
+            price_to_y(latest.close),
+            latest_color,
+        );
+    }
 
-        // Body (Wick omitted for clean high-density tick candle display)
-        let top_body = y_open.min(y_close);
-        let bottom_body = y_open.max(y_close);
-        let half_w = candle_width * 0.5;
+    // 2. Cache / build confirmed historical bars (i_from_end >= 1) + horizontal grid + delimiters
+    let confirmed_slice = &visible_candles[..visible_candles.len().saturating_sub(1)];
+    let mut content_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    content_hash = fnv_mix_tc(
+        content_hash,
+        u32::from_le_bytes(theme.grid_color.to_array()) as u64,
+    );
+    content_hash = fnv_mix_tc(content_hash, num_grid_lines as u64);
+    for c in confirmed_slice {
+        content_hash = fnv_mix_tc(content_hash, c.open.to_bits());
+        content_hash = fnv_mix_tc(content_hash, c.close.to_bits());
+        content_hash = fnv_mix_tc(
+            content_hash,
+            (c.time_sec as u64) ^ (u64::from(c.is_minute_changed) << 62),
+        );
+    }
 
-        if (bottom_body - top_body).abs() < 1.0 {
-            // Doji flat line
-            painter.line_segment(
-                [
-                    Pos2::new(center_x - half_w, y_open),
-                    Pos2::new(center_x + half_w, y_open),
-                ],
-                Stroke::new(1.0_f32, body_color),
-            );
-        } else {
-            let body_rect = Rect::from_min_max(
-                Pos2::new(center_x - half_w, top_body),
-                Pos2::new(center_x + half_w, bottom_body),
-            );
-            painter.rect_filled(body_rect, rounding, body_color);
+    let cache_key = StaticTickCandleKey {
+        plot_min_bits: [plot_rect.min.x.to_bits(), plot_rect.min.y.to_bits()],
+        plot_max_bits: [plot_rect.max.x.to_bits(), plot_rect.max.y.to_bits()],
+        ppp_bits: ppp.to_bits(),
+        price_min_bits: price_min.to_bits(),
+        price_max_bits: price_max.to_bits(),
+        candle_width_bits: candle_width.to_bits(),
+        step_x_bits: step_x.to_bits(),
+        time_width_bits: time_width.to_bits(),
+        offset_sec,
+        total_candles: candles.len(),
+        visible_count: visible_candles.len(),
+        latest_is_minute_changed: latest.is_minute_changed,
+        content_hash,
+    };
+
+    let cached_static = STATIC_TICK_CANDLE_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(pos) = cache.iter().position(|e| e.key == cache_key) {
+            let entry = cache.remove(pos);
+            cache.push(entry.clone());
+            return entry;
         }
+
+        let mut static_mesh = egui::Mesh::default();
+        static_mesh.vertices.reserve(confirmed_slice.len() * 4 + 64);
+        static_mesh.indices.reserve(confirmed_slice.len() * 6 + 96);
+        let mut captions = Vec::new();
+
+        // Thin 0.5pt-equivalent crisp 1-physical-pixel horizontal grid lines
+        let px = 1.0 / ppp;
+        let grid_color = theme.grid_color.gamma_multiply((0.5 * ppp).min(1.0));
+        for i in 0..=num_grid_lines {
+            let ratio = i as f64 / num_grid_lines as f64;
+            let p = price_min + ratio * price_span;
+            let y0 = (price_to_y(p) * ppp).round() / ppp;
+            static_mesh.add_colored_rect(
+                Rect::from_min_max(
+                    Pos2::new(plot_rect.left(), y0),
+                    Pos2::new(plot_rect.right(), y0 + px),
+                ),
+                grid_color,
+            );
+        }
+
+        let mut last_label_x = initial_last_label_x;
+        for (i_from_end, candle) in candles.iter().rev().enumerate().skip(1) {
+            let center_x = right_edge - (i_from_end as f32) * step_x;
+            if center_x < plot_rect.left() - candle_width {
+                break;
+            }
+
+            if candle.is_minute_changed {
+                let bars_in_min = (i_from_end + 1 < candles.len()).then(&mut minute_size);
+                let line_x = center_x - step_x * 0.5;
+                if line_x >= plot_rect.left() && line_x <= plot_rect.right() {
+                    let day_sec = (candle.time_sec + offset_sec).rem_euclid(86400);
+                    let hrs = (day_sec / 3600) as u8;
+                    let mins = ((day_sec % 3600) / 60) as u8;
+                    let line_color = if mins == 0 {
+                        Color32::from_rgba_unmultiplied(140, 200, 255, 120)
+                    } else {
+                        Color32::from_rgba_unmultiplied(80, 140, 220, 60)
+                    };
+                    let (x0, x1) = snap_band(line_x, 1.0, ppp);
+                    static_mesh.add_colored_rect(
+                        Rect::from_min_max(
+                            Pos2::new(x0, plot_rect.top()),
+                            Pos2::new(x1, plot_rect.bottom()),
+                        ),
+                        line_color,
+                    );
+
+                    let label_x = caption_left(plot_rect, line_x, time_width) + time_width * 0.5;
+                    if last_label_x - label_x >= time_width + 6.0 {
+                        last_label_x = label_x;
+                        captions.push(TickBoundaryCaption {
+                            label_x,
+                            hrs,
+                            mins,
+                            bars_in_min,
+                        });
+                    }
+                }
+            }
+
+            let body_color = if candle.is_bull() {
+                bull_color
+            } else if candle.is_bear() {
+                bear_color
+            } else {
+                doji_color
+            };
+            append_tick_candle_bar(
+                &mut static_mesh,
+                ppp,
+                center_x,
+                half_w,
+                price_to_y(candle.open),
+                price_to_y(candle.close),
+                body_color,
+            );
+        }
+
+        let entry = StaticTickCandleEntry {
+            key: cache_key,
+            mesh: Arc::new(static_mesh),
+            captions: Arc::new(captions),
+        };
+        if cache.len() >= STATIC_TICK_CANDLE_CACHE_SLOTS {
+            cache.remove(0);
+        }
+        cache.push(entry.clone());
+        entry
+    });
+
+    if !cached_static.mesh.is_empty() {
+        plot_painter.add(egui::Shape::Mesh(Arc::clone(&cached_static.mesh)));
+    }
+    if !dynamic_mesh.is_empty() {
+        plot_painter.add(egui::Shape::mesh(dynamic_mesh));
+    }
+
+    let fy = footer_y(plot_rect);
+    let show_vol_badge = plot_rect.height() >= 85.0;
+    let draw_caption = |cap: TickBoundaryCaption| {
+        painter.text(
+            Pos2::new(cap.label_x, fy),
+            egui::Align2::CENTER_CENTER,
+            format!("{:02}:{:02}", cap.hrs, cap.mins),
+            fonts::NUMBER,
+            style::MUTED,
+        );
+        if let Some(bars_in_min) = cap.bars_in_min.filter(|_| show_vol_badge) {
+            let badge_color = if bars_in_min >= 20 {
+                Color32::from_rgb(255, 190, 60)
+            } else if bars_in_min >= 10 {
+                Color32::from_rgb(140, 210, 160)
+            } else {
+                Color32::from_rgb(110, 145, 185)
+            };
+            painter.text(
+                Pos2::new(cap.label_x, plot_rect.top() + 8.0),
+                egui::Align2::CENTER_CENTER,
+                format!("{bars_in_min}b"),
+                fonts::SMALL,
+                badge_color,
+            );
+        }
+    };
+    if let Some(cap) = dynamic_caption {
+        draw_caption(cap);
+    }
+    for &cap in cached_static.captions.iter() {
+        draw_caption(cap);
     }
 
     // Hover crosshair and price inspection

@@ -2,7 +2,10 @@
 //! Builds immutable `EngineProjection` snapshots for the UI exchange.
 
 use crate::config::TimezoneRule;
-use crate::core::models::{BrokerOverview, EngineProjection, MoveDirection, PairComparison};
+use crate::core::models::{
+    BrokerOverview, EngineProjection, MoveDirection, PairComparison, PriceMode,
+};
+use crate::core::ports::UiProjectionDemand;
 use crate::core::types::{
     BrokerId, ConnectionState, FreshnessState, HeartbeatState, MonoNs, UtcMs,
 };
@@ -26,6 +29,33 @@ impl TickEngine {
         current_utc_now: UtcMs,
         now_mono: MonoNs,
         include_analytics: bool,
+    ) -> EngineProjection {
+        self.build_projection(
+            current_utc_now,
+            now_mono,
+            include_analytics,
+            UiProjectionDemand::all(),
+        )
+    }
+
+    /// Lightweight UI-driven projection that materializes only the views currently displayed
+    /// in the dashboard, minimizing lock hold duration on the hot tick-ingestion path.
+    #[must_use]
+    pub fn make_ui_projection(
+        &self,
+        current_utc_now: UtcMs,
+        now_mono: MonoNs,
+        demand: UiProjectionDemand,
+    ) -> EngineProjection {
+        self.build_projection(current_utc_now, now_mono, false, demand)
+    }
+
+    fn build_projection(
+        &self,
+        current_utc_now: UtcMs,
+        now_mono: MonoNs,
+        include_analytics: bool,
+        demand: UiProjectionDemand,
     ) -> EngineProjection {
         let mut broker_overviews = Vec::with_capacity(self.config.brokers.len());
 
@@ -151,35 +181,70 @@ impl TickEngine {
             ema_lead_lag_ms: self.matcher.current_ema_ms,
         });
 
-        let mut candle_views = HashMap::with_capacity(self.config.history.retentions.len());
-        let mut mid_candle_views = HashMap::with_capacity(self.config.history.retentions.len());
-        let mut stack_broker_ids = [0 as BrokerId; 16];
-        let mut heap_broker_ids = Vec::new();
-        let broker_ids: &[BrokerId] = if self.config.brokers.len() <= stack_broker_ids.len() {
-            for (i, b) in self.config.brokers.iter().enumerate() {
-                stack_broker_ids[i] = b.id;
+        let mut candle_views = HashMap::new();
+        let mut mid_candle_views = HashMap::new();
+        if demand.all_views || demand.candle_request.is_some() {
+            let mut stack_broker_ids = [0 as BrokerId; 16];
+            let mut heap_broker_ids = Vec::new();
+            let broker_ids: &[BrokerId] = if self.config.brokers.len() <= stack_broker_ids.len() {
+                for (i, b) in self.config.brokers.iter().enumerate() {
+                    stack_broker_ids[i] = b.id;
+                }
+                &stack_broker_ids[..self.config.brokers.len()]
+            } else {
+                heap_broker_ids.extend(self.config.brokers.iter().map(|b| b.id));
+                &heap_broker_ids
+            };
+
+            if demand.all_views {
+                candle_views.reserve(self.config.history.retentions.len());
+                mid_candle_views.reserve(self.config.history.retentions.len());
+                for retention in &self.config.history.retentions {
+                    let period = retention.period_ms;
+                    let cv = self.candle_book.get_candle_view(
+                        period,
+                        broker_ids,
+                        retention.slots,
+                        current_utc_now,
+                    );
+                    candle_views.insert(period, cv);
+                    let mid_cv = self.mid_candle_book.get_candle_view(
+                        period,
+                        broker_ids,
+                        retention.slots,
+                        current_utc_now,
+                    );
+                    mid_candle_views.insert(period, mid_cv);
+                }
+            } else if let Some((requested_period, mode)) = demand.candle_request {
+                let slots = self
+                    .config
+                    .history
+                    .retentions
+                    .iter()
+                    .find(|r| r.period_ms == requested_period)
+                    .map_or(120, |r| r.slots);
+                match mode {
+                    PriceMode::Bid | PriceMode::Ask => {
+                        let cv = self.candle_book.get_candle_view(
+                            requested_period,
+                            broker_ids,
+                            slots,
+                            current_utc_now,
+                        );
+                        candle_views.insert(requested_period, cv);
+                    }
+                    PriceMode::Mid => {
+                        let mid_cv = self.mid_candle_book.get_candle_view(
+                            requested_period,
+                            broker_ids,
+                            slots,
+                            current_utc_now,
+                        );
+                        mid_candle_views.insert(requested_period, mid_cv);
+                    }
+                }
             }
-            &stack_broker_ids[..self.config.brokers.len()]
-        } else {
-            heap_broker_ids.extend(self.config.brokers.iter().map(|b| b.id));
-            &heap_broker_ids
-        };
-        for retention in &self.config.history.retentions {
-            let period = retention.period_ms;
-            let cv = self.candle_book.get_candle_view(
-                period,
-                broker_ids,
-                retention.slots,
-                current_utc_now,
-            );
-            candle_views.insert(period, cv);
-            let mid_cv = self.mid_candle_book.get_candle_view(
-                period,
-                broker_ids,
-                retention.slots,
-                current_utc_now,
-            );
-            mid_candle_views.insert(period, mid_cv);
         }
 
         // 1. Observed Broker Consensus & Dispersion
@@ -273,17 +338,33 @@ impl TickEngine {
         let latency_summary = crate::metrics::StageLatencySummary::default();
 
         // 5. Realtime Quote History
-        let mut realtime_quote_points = Vec::with_capacity(self.realtime_quote_history.len());
-        realtime_quote_points.extend(self.realtime_quote_history.iter().cloned());
+        let realtime_quote_points = if demand.all_views || demand.needs_quote_path {
+            let mut pts = Vec::with_capacity(self.realtime_quote_history.len());
+            pts.extend(self.realtime_quote_history.iter().cloned());
+            pts
+        } else {
+            Vec::new()
+        };
 
         // 6. Tick Candles
-        let mut tick_candles = HashMap::with_capacity(self.tick_candle_trackers.len());
-        for (&bid, tracker) in &self.tick_candle_trackers {
-            let (front, back) = tracker.candles.as_slices();
-            let mut bars = Vec::with_capacity(front.len() + back.len());
-            bars.extend_from_slice(front);
-            bars.extend_from_slice(back);
-            tick_candles.insert(bid, bars);
+        let mut tick_candles = HashMap::new();
+        if demand.all_views {
+            tick_candles.reserve(self.tick_candle_trackers.len());
+            for (&bid, tracker) in &self.tick_candle_trackers {
+                let (front, back) = tracker.candles.as_slices();
+                let mut bars = Vec::with_capacity(front.len() + back.len());
+                bars.extend_from_slice(front);
+                bars.extend_from_slice(back);
+                tick_candles.insert(bid, bars);
+            }
+        } else if let Some(target_bid) = demand.tick_candle_broker {
+            if let Some(tracker) = self.tick_candle_trackers.get(&target_bid) {
+                let (front, back) = tracker.candles.as_slices();
+                let mut bars = Vec::with_capacity(front.len() + back.len());
+                bars.extend_from_slice(front);
+                bars.extend_from_slice(back);
+                tick_candles.insert(target_bid, bars);
+            }
         }
 
         // Runtime 60Hz snapshots only render the latest 10 diagnostics in the Debug overlay;

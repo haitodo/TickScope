@@ -178,10 +178,7 @@ fn main() -> eframe::Result<()> {
         app
     };
 
-    let native_options = eframe::NativeOptions {
-        viewport: tick_scope::ui::dashboard_viewport(&ui_state, false),
-        ..Default::default()
-    };
+    let native_options = tick_scope::ui::dashboard_native_options(&ui_state, false);
 
     log::info!("TickScope running. Starting egui GUI window...");
     let result = eframe::run_native(

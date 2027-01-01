@@ -3,8 +3,8 @@ use super::common::{
     price_decimals_for_pip, price_label_y, resolve_chart_offset_ms, PRICE_AXIS_WIDTH, STRIP_HEIGHT,
 };
 use super::scale::{
-    draw_clip_marker, extract_valid_quote_candidates_for_mode, resolve_candle_follow_scale,
-    FollowStatusInfo, MarginEdgeLatchSide,
+    append_clip_marker_to_mesh, extract_valid_quote_candidates_for_mode,
+    resolve_candle_follow_scale, FollowStatusInfo, MarginEdgeLatchSide,
 };
 use super::theme::{broker_color_for_name, dim_candle_color, ChartTheme};
 use crate::core::models::{BrokerOverview, CandleView, Ohlc, PriceMode, ReplayTrade, SlotState};
@@ -13,6 +13,55 @@ use crate::ui::fonts;
 use crate::ui::settings::{CandleFollowCriteria, CandlePriceScaleMode, ChartTimeZone};
 use crate::ui::shared::broker_name;
 use egui::{Color32, Pos2, Rect, Stroke};
+use std::cell::RefCell;
+use std::sync::Arc;
+
+const STATIC_CANDLE_CACHE_SLOTS: usize = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StaticCandleCacheKey {
+    plot_min_bits: [u32; 2],
+    plot_max_bits: [u32; 2],
+    ppp_bits: u32,
+    chart_min_bits: u64,
+    chart_max_bits: u64,
+    bar_width_bits: u32,
+    period_ms: i64,
+    chart_offset_ms: i64,
+    time_width_bits: u32,
+    start_idx: usize,
+    static_end_idx: usize,
+    total_slots: usize,
+    broker_count: usize,
+    content_hash: u64,
+}
+
+#[derive(Clone)]
+struct StaticCandleCacheEntry {
+    key: StaticCandleCacheKey,
+    plot_mesh: Arc<egui::Mesh>,
+    clip_mesh: Option<Arc<egui::Mesh>>,
+    time_captions: Arc<Vec<(f32, u8, u8)>>,
+}
+
+thread_local! {
+    static STATIC_CANDLE_CACHE: RefCell<Vec<StaticCandleCacheEntry>> =
+        RefCell::new(Vec::with_capacity(STATIC_CANDLE_CACHE_SLOTS));
+}
+
+#[inline]
+fn fnv_mix(mut hash: u64, val: u64) -> u64 {
+    hash ^= val;
+    hash.wrapping_mul(0x0000_0100_0000_01B3)
+}
+
+#[inline]
+fn snap_1pt_band(center: f32, ppp: f32) -> (f32, f32) {
+    let px = 1.0 / ppp;
+    let start = ((center - 0.5) * ppp).round() / ppp;
+    let span = ((1.0 * ppp).round() / ppp).max(px);
+    (start, start + span)
+}
 
 /// Multiple broker Candlestick Chart (RFC §84, §85, §86, §87)
 /// Distinguishes brokers by identity colors and distinguish up/down bars
@@ -531,17 +580,11 @@ pub(crate) fn paint_candlesticks(
         .map(price_to_y)
         .filter(|y| plot_rect.y_range().contains(*y))
         .map(badge_y);
+    let ppp = painter.ctx().pixels_per_point().max(1.0);
     let grid_steps = super::common::grid_steps(plot_rect, 4);
     for i in 0..=grid_steps {
         let p = chart_min + (price_range / f64::from(grid_steps)) * f64::from(i);
         let y = price_to_y(p);
-        painter.line_segment(
-            [
-                Pos2::new(plot_rect.left(), y),
-                Pos2::new(plot_rect.right(), y),
-            ],
-            Stroke::new(1.0_f32, theme.grid_color),
-        );
         let label_y = price_label_y(plot_rect, y);
         if current_label_y.is_some_and(|cy| (cy - label_y).abs() < 17.0) {
             continue;
@@ -614,7 +657,10 @@ pub(crate) fn paint_candlesticks(
         );
     }
 
-    // Draw candles with user-specified bar_width and pixel-aligned layout
+    // Draw grid, boundaries, and candlesticks via unfeathered single-Mesh batches.
+    // Closed historical slots [start_idx..static_end_idx] + grid + boundary lines are cached
+    // in `Arc<egui::Mesh>` so steady-state tick updates only build the live rightmost slot(s)
+    // and submit a single merged GPU draw call without `clip_rect` ping-ponging.
     let plot_painter = painter.with_clip_rect(plot_rect);
     let (chart_offset_ms, _) = resolve_chart_offset_ms(
         *chart_timezone,
@@ -623,75 +669,216 @@ pub(crate) fn paint_candlesticks(
         broker_overviews,
     );
 
-    // Draw every boundary but omit captions that would touch a neighbour.
     let time_width = minute_width(painter);
-    let mut next_caption_x = plot_rect.left() + time_width * 0.5;
-    for i in start_idx..total_slots {
-        let Some(slot_utc) = view.slot_starts.get(i) else {
-            continue;
-        };
-        let slot_utc_ms = slot_utc.0;
-        let is_minute_boundary = if view.period_ms < 60_000 {
-            slot_utc_ms % 60_000 == 0
-        } else {
-            slot_utc_ms % 300_000 == 0
-        };
+    let static_end_idx = total_slots.saturating_sub(2).max(start_idx);
 
-        if !is_minute_boundary {
-            continue;
-        }
-
-        let offset_from_latest = (total_slots - 1).saturating_sub(i) as f32;
-        let slot_center_x = (right_slot_center_x - offset_from_latest * slot_width).round();
-        let slot_boundary_x = (slot_center_x - slot_width * 0.5).round();
-
-        if slot_boundary_x < plot_rect.left() || slot_boundary_x > plot_rect.right() {
-            continue;
-        }
-
-        let is_hour_boundary = slot_utc_ms % 3_600_000 == 0;
-        let line_color = if is_hour_boundary {
-            Color32::from_rgba_unmultiplied(130, 200, 255, 80)
-        } else {
-            Color32::from_rgba_unmultiplied(90, 160, 240, 45)
-        };
-
-        plot_painter.line_segment(
-            [
-                Pos2::new(slot_boundary_x, plot_rect.top()),
-                Pos2::new(slot_boundary_x, plot_rect.bottom()),
-            ],
-            Stroke::new(1.0_f32, line_color),
+    let mut content_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    content_hash = fnv_mix(
+        content_hash,
+        u32::from_le_bytes(theme.grid_color.to_array()) as u64,
+    );
+    content_hash = fnv_mix(content_hash, grid_steps as u64);
+    if let Some(first_utc) = view.slot_starts.get(start_idx) {
+        content_hash = fnv_mix(content_hash, first_utc.0 as u64);
+    }
+    if let Some(last_utc) = view.slot_starts.last() {
+        content_hash = fnv_mix(content_hash, last_utc.0 as u64);
+    }
+    for info in &broker_infos {
+        content_hash = fnv_mix(
+            content_hash,
+            u32::from_le_bytes(info.color.to_array()) as u64,
         );
-
-        // Footer time caption if not too close to the borders
-        if slot_boundary_x >= next_caption_x
-            && slot_boundary_x <= plot_rect.right() - time_width * 0.5
-        {
-            next_caption_x = slot_boundary_x + time_width + 6.0;
-            let local_ms = slot_utc_ms + chart_offset_ms;
-            let day_ms = local_ms.rem_euclid(86_400_000);
-            let hrs = day_ms / 3_600_000;
-            let mins = (day_ms % 3_600_000) / 60_000;
-            let label = format!("{hrs:02}:{mins:02}");
-            painter.text(
-                Pos2::new(slot_boundary_x, footer_y(plot_rect)),
-                egui::Align2::CENTER_CENTER,
-                label,
-                fonts::NUMBER,
-                crate::ui::style::MUTED,
-            );
+        content_hash = fnv_mix(
+            content_hash,
+            u32::from_le_bytes(info.dim_color.to_array()) as u64,
+        );
+        let end = static_end_idx.min(info.slots.len());
+        if start_idx < end {
+            for s in &info.slots[start_idx..end] {
+                content_hash = fnv_mix(content_hash, (s.state as u64) ^ (s.revision << 8));
+                if let Some(o) = &s.ohlc {
+                    content_hash = fnv_mix(content_hash, o.open.to_bits());
+                    content_hash = fnv_mix(content_hash, o.high.to_bits());
+                    content_hash = fnv_mix(content_hash, o.low.to_bits());
+                    content_hash = fnv_mix(content_hash, o.close.to_bits());
+                }
+            }
         }
     }
 
-    for i in start_idx..total_slots {
+    let cache_key = StaticCandleCacheKey {
+        plot_min_bits: [plot_rect.min.x.to_bits(), plot_rect.min.y.to_bits()],
+        plot_max_bits: [plot_rect.max.x.to_bits(), plot_rect.max.y.to_bits()],
+        ppp_bits: ppp.to_bits(),
+        chart_min_bits: chart_min.to_bits(),
+        chart_max_bits: chart_max.to_bits(),
+        bar_width_bits: bar_width.to_bits(),
+        period_ms: view.period_ms,
+        chart_offset_ms,
+        time_width_bits: time_width.to_bits(),
+        start_idx,
+        static_end_idx,
+        total_slots,
+        broker_count: broker_infos.len(),
+        content_hash,
+    };
+
+    let cached_static = STATIC_CANDLE_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if let Some(pos) = cache.iter().position(|e| e.key == cache_key) {
+            let entry = cache.remove(pos);
+            cache.push(entry.clone());
+            return Some(entry);
+        }
+
+        let est_static_candles =
+            static_end_idx.saturating_sub(start_idx) * broker_infos.len().max(1);
+        let mut static_mesh = egui::Mesh::default();
+        static_mesh.vertices.reserve(est_static_candles * 8 + 64);
+        static_mesh.indices.reserve(est_static_candles * 12 + 96);
+        let mut static_clip_mesh = egui::Mesh::default();
+        let mut captions = Vec::new();
+
+        // 1. Horizontal grid lines (crisp unfeathered quads)
+        for i in 0..=grid_steps {
+            let p = chart_min + (price_range / f64::from(grid_steps)) * f64::from(i);
+            let (y0, y1) = snap_1pt_band(price_to_y(p), ppp);
+            static_mesh.add_colored_rect(
+                Rect::from_min_max(
+                    Pos2::new(plot_rect.left(), y0),
+                    Pos2::new(plot_rect.right(), y1),
+                ),
+                theme.grid_color,
+            );
+        }
+
+        // 2. Vertical minute / 5-minute / hour boundary lines & collected footer captions
+        let mut next_caption_x = plot_rect.left() + time_width * 0.5;
+        for i in start_idx..total_slots {
+            let Some(slot_utc) = view.slot_starts.get(i) else {
+                continue;
+            };
+            let slot_utc_ms = slot_utc.0;
+            let is_minute_boundary = if view.period_ms < 60_000 {
+                slot_utc_ms % 60_000 == 0
+            } else {
+                slot_utc_ms % 300_000 == 0
+            };
+            if !is_minute_boundary {
+                continue;
+            }
+
+            let offset_from_latest = (total_slots - 1).saturating_sub(i) as f32;
+            let slot_center_x = (right_slot_center_x - offset_from_latest * slot_width).round();
+            let slot_boundary_x = (slot_center_x - slot_width * 0.5).round();
+            if slot_boundary_x < plot_rect.left() || slot_boundary_x > plot_rect.right() {
+                continue;
+            }
+
+            let is_hour_boundary = slot_utc_ms % 3_600_000 == 0;
+            let line_color = if is_hour_boundary {
+                Color32::from_rgba_unmultiplied(130, 200, 255, 80)
+            } else {
+                Color32::from_rgba_unmultiplied(90, 160, 240, 45)
+            };
+            let (x0, x1) = snap_1pt_band(slot_boundary_x, ppp);
+            static_mesh.add_colored_rect(
+                Rect::from_min_max(
+                    Pos2::new(x0, plot_rect.top()),
+                    Pos2::new(x1, plot_rect.bottom()),
+                ),
+                line_color,
+            );
+
+            if slot_boundary_x >= next_caption_x
+                && slot_boundary_x <= plot_rect.right() - time_width * 0.5
+            {
+                next_caption_x = slot_boundary_x + time_width + 6.0;
+                let local_ms = slot_utc_ms + chart_offset_ms;
+                let day_ms = local_ms.rem_euclid(86_400_000);
+                let hrs = (day_ms / 3_600_000) as u8;
+                let mins = ((day_ms % 3_600_000) / 60_000) as u8;
+                captions.push((slot_boundary_x, hrs, mins));
+            }
+        }
+
+        // 3. Historical slots [start_idx..static_end_idx]
+        for i in start_idx..static_end_idx {
+            let offset_from_latest = (total_slots - 1).saturating_sub(i) as f32;
+            let slot_center_x = (right_slot_center_x - offset_from_latest * slot_width).round();
+            if slot_center_x + slot_width * 0.5 < plot_rect.left() {
+                continue;
+            }
+            let group_left = slot_center_x - candle_group_width * 0.5;
+            for (broker_index, info) in broker_infos.iter().enumerate() {
+                if let Some(s) = info.slots.get(i) {
+                    if s.state != SlotState::Empty {
+                        if let Some(ohlc) = &s.ohlc {
+                            let cx = (group_left
+                                + broker_index as f32 * (bar_width + candle_gap)
+                                + bar_width * 0.5)
+                                .round();
+                            append_candle_to_mesh(
+                                &mut static_mesh,
+                                ppp,
+                                cx,
+                                bar_width,
+                                ohlc,
+                                price_to_y,
+                                info.color,
+                                info.dim_color,
+                            );
+                            if ohlc.high > chart_max {
+                                append_clip_marker_to_mesh(
+                                    &mut static_clip_mesh,
+                                    cx,
+                                    plot_rect.top() + 3.0,
+                                    true,
+                                    info.color,
+                                );
+                            }
+                            if ohlc.low < chart_min {
+                                append_clip_marker_to_mesh(
+                                    &mut static_clip_mesh,
+                                    cx,
+                                    plot_rect.bottom() - 3.0,
+                                    false,
+                                    info.color,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let entry = StaticCandleCacheEntry {
+            key: cache_key,
+            plot_mesh: Arc::new(static_mesh),
+            clip_mesh: (!static_clip_mesh.is_empty()).then(|| Arc::new(static_clip_mesh)),
+            time_captions: Arc::new(captions),
+        };
+        if cache.len() >= STATIC_CANDLE_CACHE_SLOTS {
+            cache.remove(0);
+        }
+        cache.push(entry.clone());
+        Some(entry)
+    });
+
+    // Dynamic rightmost slot(s) [static_end_idx..total_slots] (typically at most 2 slots)
+    let mut dynamic_mesh = egui::Mesh::default();
+    let mut dynamic_clip_mesh = egui::Mesh::default();
+    let live_count = total_slots.saturating_sub(static_end_idx) * broker_infos.len().max(1);
+    dynamic_mesh.vertices.reserve(live_count * 12);
+    dynamic_mesh.indices.reserve(live_count * 18);
+
+    for i in static_end_idx..total_slots {
         let offset_from_latest = (total_slots - 1).saturating_sub(i) as f32;
         let slot_center_x = (right_slot_center_x - offset_from_latest * slot_width).round();
-
         if slot_center_x + slot_width * 0.5 < plot_rect.left() {
             continue;
         }
-
         let group_left = slot_center_x - candle_group_width * 0.5;
         for (broker_index, info) in broker_infos.iter().enumerate() {
             if let Some(s) = info.slots.get(i) {
@@ -701,8 +888,9 @@ pub(crate) fn paint_candlesticks(
                             + broker_index as f32 * (bar_width + candle_gap)
                             + bar_width * 0.5)
                             .round();
-                        draw_single_candle(
-                            &plot_painter,
+                        append_candle_to_mesh(
+                            &mut dynamic_mesh,
+                            ppp,
                             cx,
                             bar_width,
                             ohlc,
@@ -710,14 +898,18 @@ pub(crate) fn paint_candlesticks(
                             info.color,
                             info.dim_color,
                         );
-
-                        // Draw out-of-bounds clip indicators if candle exceeds chart boundaries
                         if ohlc.high > chart_max {
-                            draw_clip_marker(painter, cx, plot_rect.top() + 3.0, true, info.color);
+                            append_clip_marker_to_mesh(
+                                &mut dynamic_clip_mesh,
+                                cx,
+                                plot_rect.top() + 3.0,
+                                true,
+                                info.color,
+                            );
                         }
                         if ohlc.low < chart_min {
-                            draw_clip_marker(
-                                painter,
+                            append_clip_marker_to_mesh(
+                                &mut dynamic_clip_mesh,
                                 cx,
                                 plot_rect.bottom() - 3.0,
                                 false,
@@ -727,6 +919,39 @@ pub(crate) fn paint_candlesticks(
                     }
                 }
             }
+        }
+    }
+
+    // Emit all plot-clipped meshes contiguously so epaint merges them into 1 GPU draw call,
+    // then emit outer-clipped markers and footer captions without scissor thrashing.
+    if let Some(ref entry) = cached_static {
+        if !entry.plot_mesh.is_empty() {
+            plot_painter.add(egui::Shape::Mesh(Arc::clone(&entry.plot_mesh)));
+        }
+    }
+    if !dynamic_mesh.is_empty() {
+        plot_painter.add(egui::Shape::mesh(dynamic_mesh));
+    }
+
+    if let Some(ref entry) = cached_static {
+        if let Some(ref clip_mesh) = entry.clip_mesh {
+            painter.add(egui::Shape::Mesh(Arc::clone(clip_mesh)));
+        }
+    }
+    if !dynamic_clip_mesh.is_empty() {
+        painter.add(egui::Shape::mesh(dynamic_clip_mesh));
+    }
+
+    if let Some(ref entry) = cached_static {
+        let fy = footer_y(plot_rect);
+        for &(x, hrs, mins) in entry.time_captions.iter() {
+            painter.text(
+                Pos2::new(x, fy),
+                egui::Align2::CENTER_CENTER,
+                format!("{hrs:02}:{mins:02}"),
+                fonts::NUMBER,
+                crate::ui::style::MUTED,
+            );
         }
     }
 
@@ -1645,8 +1870,11 @@ fn draw_exit_marker(painter: &egui::Painter, point: Pos2, color: Color32) {
         Stroke::new(1.25_f32, color),
     );
 }
-pub fn draw_single_candle<F>(
-    painter: &egui::Painter,
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn append_candle_to_mesh<F>(
+    mesh: &mut egui::Mesh,
+    ppp: f32,
     cx: f32,
     bar_width: f32,
     ohlc: &Ohlc,
@@ -1661,25 +1889,56 @@ pub fn draw_single_candle<F>(
     let y_high = price_to_y(ohlc.high).round();
     let y_low = price_to_y(ohlc.low).round();
 
-    let is_up = ohlc.close >= ohlc.open;
-    let color = if is_up { up_color } else { down_color };
+    let color = if ohlc.close >= ohlc.open {
+        up_color
+    } else {
+        down_color
+    };
 
-    // Wick: Snap to integer X coordinate for a 1px solid crisp vertical line
     let wick_x = cx.round();
-    painter.line_segment(
-        [Pos2::new(wick_x, y_high), Pos2::new(wick_x, y_low)],
-        Stroke::new(1.0_f32, color),
-    );
-
-    // Body: Snap edges to integer coordinates to eliminate subpixel blurring
     let top_body = y_open.min(y_close);
     let bottom_body = y_open.max(y_close).max(top_body + 1.0);
     let half_width = (bar_width * 0.5).floor().max(1.0);
+
+    // Split upper and lower wicks around the body so wick pixels never overdraw body pixels.
+    let (wick_l, wick_r) = snap_1pt_band(wick_x, ppp);
+    if y_high < top_body {
+        mesh.add_colored_rect(
+            Rect::from_min_max(Pos2::new(wick_l, y_high), Pos2::new(wick_r, top_body)),
+            color,
+        );
+    }
+    if y_low > bottom_body {
+        mesh.add_colored_rect(
+            Rect::from_min_max(Pos2::new(wick_l, bottom_body), Pos2::new(wick_r, y_low)),
+            color,
+        );
+    }
+
     let body_rect = Rect::from_min_max(
         Pos2::new(wick_x - half_width, top_body),
         Pos2::new(wick_x + half_width, bottom_body),
     );
-    painter.rect_filled(body_rect, 0.0, color);
+    mesh.add_colored_rect(body_rect, color);
+}
+
+pub fn draw_single_candle<F>(
+    painter: &egui::Painter,
+    cx: f32,
+    bar_width: f32,
+    ohlc: &Ohlc,
+    price_to_y: F,
+    up_color: Color32,
+    down_color: Color32,
+) where
+    F: Fn(f64) -> f32,
+{
+    let ppp = painter.ctx().pixels_per_point().max(1.0);
+    let mut mesh = egui::Mesh::default();
+    append_candle_to_mesh(
+        &mut mesh, ppp, cx, bar_width, ohlc, price_to_y, up_color, down_color,
+    );
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 #[cfg(test)]

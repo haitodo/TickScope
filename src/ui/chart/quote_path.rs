@@ -16,6 +16,134 @@ pub enum ChartXAxisMode {
     TickCount,
 }
 
+#[derive(Clone, Copy)]
+struct M4Bucket {
+    col: i32,
+    count: usize,
+    first: Pos2,
+    min_idx: usize,
+    min: Pos2,
+    max_idx: usize,
+    max: Pos2,
+    last_idx: usize,
+    last: Pos2,
+}
+
+/// Spike-preserving M4 pixel-column line decimator `(first, min, max, last)`.
+///
+/// Compresses arbitrarily dense tick bursts falling into the same physical pixel column
+/// to at most 4 chronological extrema points, preserving 100% of single-tick high/low spikes
+/// while eliminating sub-pixel miter/feathering vertex explosion and overdraw.
+pub(crate) struct M4LineDecimator {
+    ppp: f32,
+    eps: f32,
+    active: Option<M4Bucket>,
+    last_raw: Option<Pos2>,
+}
+
+impl M4LineDecimator {
+    #[inline]
+    pub fn new(pixels_per_point: f32) -> Self {
+        let ppp = pixels_per_point.max(1.0);
+        Self {
+            ppp,
+            eps: 0.2 / ppp,
+            active: None,
+            last_raw: None,
+        }
+    }
+
+    #[inline]
+    fn push_distinct(out: &mut Vec<Pos2>, pt: Pos2, eps: f32) {
+        if let Some(prev) = out.last() {
+            if (prev.x - pt.x).abs() <= eps && (prev.y - pt.y).abs() <= eps {
+                return;
+            }
+        }
+        out.push(pt);
+    }
+
+    #[inline]
+    fn flush_bucket(bucket: &M4Bucket, out: &mut Vec<Pos2>, eps: f32, is_final: bool) {
+        Self::push_distinct(out, bucket.first, eps);
+        if bucket.count >= 2 {
+            let (idx1, p1, idx2, p2) = if bucket.min_idx <= bucket.max_idx {
+                (bucket.min_idx, bucket.min, bucket.max_idx, bucket.max)
+            } else {
+                (bucket.max_idx, bucket.max, bucket.min_idx, bucket.min)
+            };
+            if idx1 > 0 && idx1 < bucket.last_idx {
+                Self::push_distinct(out, p1, eps);
+            }
+            if idx2 > 0 && idx2 < bucket.last_idx && idx2 != idx1 {
+                Self::push_distinct(out, p2, eps);
+            }
+            if is_final {
+                if let Some(prev) = out.last_mut() {
+                    if (prev.x - bucket.last.x).abs() <= eps
+                        && (prev.y - bucket.last.y).abs() <= eps
+                    {
+                        *prev = bucket.last;
+                    } else {
+                        out.push(bucket.last);
+                    }
+                } else {
+                    out.push(bucket.last);
+                }
+            } else {
+                Self::push_distinct(out, bucket.last, eps);
+            }
+        } else if is_final {
+            if let Some(prev) = out.last_mut() {
+                *prev = bucket.last;
+            }
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, pt: Pos2, out: &mut Vec<Pos2>) {
+        self.last_raw = Some(pt);
+        let col = (pt.x * self.ppp).floor() as i32;
+        if let Some(ref mut b) = self.active {
+            if b.col == col {
+                let idx = b.count;
+                b.count += 1;
+                if pt.y < b.min.y {
+                    b.min = pt;
+                    b.min_idx = idx;
+                }
+                if pt.y > b.max.y {
+                    b.max = pt;
+                    b.max_idx = idx;
+                }
+                b.last = pt;
+                b.last_idx = idx;
+                return;
+            }
+            Self::flush_bucket(b, out, self.eps, false);
+        }
+        self.active = Some(M4Bucket {
+            col,
+            count: 1,
+            first: pt,
+            min_idx: 0,
+            min: pt,
+            max_idx: 0,
+            max: pt,
+            last_idx: 0,
+            last: pt,
+        });
+    }
+
+    #[inline]
+    pub fn finish(mut self, out: &mut Vec<Pos2>) -> Option<Pos2> {
+        if let Some(b) = self.active.take() {
+            Self::flush_bucket(&b, out, self.eps, true);
+        }
+        self.last_raw
+    }
+}
+
 pub fn advance_chart_anchor(
     chart_anchor: &mut Option<f64>,
     center_price: f64,
@@ -150,17 +278,29 @@ pub fn draw_realtime_quote_path_chart_with_visibility(
         plot_rect.top() + (normalized as f32) * plot_rect.height()
     };
 
-    // Grid lines
+    // Batch horizontal and vertical grid lines into a single unfeathered Mesh draw call
+    let ppp = painter.ctx().pixels_per_point().max(1.0);
+    let px = 1.0 / ppp;
+    let snap_1pt = |center: f32| -> (f32, f32) {
+        let start = ((center - 0.5) * ppp).round() / ppp;
+        let span = ((1.0 * ppp).round() / ppp).max(px);
+        (start, start + span)
+    };
+    let mut grid_mesh = egui::Mesh::default();
     let grid_steps = grid_steps(plot_rect, 5);
+    grid_mesh.vertices.reserve((grid_steps as usize + 8) * 4);
+    grid_mesh.indices.reserve((grid_steps as usize + 8) * 6);
+
     for i in 0..=grid_steps {
         let p = chart_min + (price_range / f64::from(grid_steps)) * f64::from(i);
         let y = price_to_y(p);
-        painter.line_segment(
-            [
-                Pos2::new(plot_rect.left(), y),
-                Pos2::new(plot_rect.right(), y),
-            ],
-            Stroke::new(1.0_f32, theme.grid_color),
+        let (y0, y1) = snap_1pt(y);
+        grid_mesh.add_colored_rect(
+            Rect::from_min_max(
+                Pos2::new(plot_rect.left(), y0),
+                Pos2::new(plot_rect.right(), y1),
+            ),
+            theme.grid_color,
         );
         painter.text(
             Pos2::new(rect.right() - 10.0, price_label_y(plot_rect, y)),
@@ -188,7 +328,14 @@ pub fn draw_realtime_quote_path_chart_with_visibility(
         }
         last_offset = offset;
         let x = plot_rect.right() - plot_rect.width() * (offset as f64 / span) as f32;
-        painter.vline(x, plot_rect.y_range(), Stroke::new(1.0, theme.grid_color));
+        let (x0, x1) = snap_1pt(x);
+        grid_mesh.add_colored_rect(
+            Rect::from_min_max(
+                Pos2::new(x0, plot_rect.top()),
+                Pos2::new(x1, plot_rect.bottom()),
+            ),
+            theme.grid_color,
+        );
         let label = painter.layout_no_wrap(format!("-{offset}{unit}"), fonts::NUMBER, style::MUTED);
         let left = caption_left(plot_rect, x, label.size().x);
         painter.galley(
@@ -206,6 +353,9 @@ pub fn draw_realtime_quote_path_chart_with_visibility(
     );
 
     let painter = painter.with_clip_rect(plot_rect.expand2(egui::vec2(4.0, 0.0)));
+    if !grid_mesh.is_empty() {
+        painter.add(egui::Shape::mesh(grid_mesh));
+    }
     ordered_brokers.sort_by_key(|(_, broker)| highlighted(broker.broker_id));
     // Skip out-of-window points once via binary search / offset instead of scanning all
     // points once per broker plus once for consensus.
@@ -217,6 +367,8 @@ pub fn draw_realtime_quote_path_chart_with_visibility(
         ChartXAxisMode::TickCount => quote_points.len().saturating_sub(visible_ticks.max(1)),
     };
     let visible_slice = &quote_points[first_visible_idx..];
+    let decimated_cap = (((plot_rect.width() * ppp).ceil() as usize).saturating_mul(2))
+        .clamp(16, visible_slice.len().max(16));
 
     // Draw background brokers first. The selected pair is drawn last in full
     // color, while every broker keeps the same line width.
@@ -228,7 +380,8 @@ pub fn draw_realtime_quote_path_chart_with_visibility(
         } else {
             dim_color(color, if is_live(broker) { 155 } else { 70 })
         };
-        let mut points: Vec<Pos2> = Vec::with_capacity(visible_slice.len());
+        let mut points: Vec<Pos2> = Vec::with_capacity(decimated_cap);
+        let mut decimator = M4LineDecimator::new(ppp);
         let mut last_x = f32::NEG_INFINITY;
         for (rel_index, pt) in visible_slice.iter().enumerate() {
             let sample_index = first_visible_idx + rel_index;
@@ -249,13 +402,13 @@ pub fn draw_realtime_quote_path_chart_with_visibility(
                 ) {
                     // Defensive guard: never draw line segments backwards in time
                     if x >= last_x {
-                        points.push(Pos2::new(x, price_to_y(mid)));
+                        decimator.push(Pos2::new(x, price_to_y(mid)), &mut points);
                         last_x = x;
                     }
                 }
             }
         }
-        let last_point = points.last().copied();
+        let last_point = decimator.finish(&mut points);
         if points.len() >= 2 {
             painter.add(egui::Shape::line(points, Stroke::new(1.4, line_color)));
         }
@@ -266,7 +419,8 @@ pub fn draw_realtime_quote_path_chart_with_visibility(
 
     // Draw Broker Median (consensus_mid) as one continuous line.
     {
-        let mut points: Vec<Pos2> = Vec::with_capacity(visible_slice.len());
+        let mut points: Vec<Pos2> = Vec::with_capacity(decimated_cap);
+        let mut decimator = M4LineDecimator::new(ppp);
         let mut last_x = f32::NEG_INFINITY;
         for (rel_index, pt) in visible_slice.iter().enumerate() {
             let index = first_visible_idx + rel_index;
@@ -283,12 +437,13 @@ pub fn draw_realtime_quote_path_chart_with_visibility(
                 ) {
                     // Defensive guard: never draw line segments backwards in time
                     if x >= last_x {
-                        points.push(Pos2::new(x, price_to_y(mid)));
+                        decimator.push(Pos2::new(x, price_to_y(mid)), &mut points);
                         last_x = x;
                     }
                 }
             }
         }
+        let _ = decimator.finish(&mut points);
         if points.len() >= 2 {
             painter.add(egui::Shape::line(
                 points,
@@ -309,5 +464,46 @@ mod tests {
 
         assert!((next - 101.2).abs() < f64::EPSILON);
         assert_eq!(anchor, Some(next));
+    }
+
+    #[test]
+    fn m4_decimator_preserves_single_tick_spikes_and_exact_endpoint() {
+        let mut out = Vec::new();
+        let mut dec = M4LineDecimator::new(1.5); // 150% HiDPI
+
+        // 80 burst ticks all landing inside physical pixel column floor(100.0 * 1.5) = 150
+        let base_x = 100.05_f32;
+        for i in 0..80 {
+            let y = match i {
+                17 => 12.5,  // single-tick extreme high spike (minimum Y)
+                53 => 288.0, // single-tick extreme low spike (maximum Y)
+                79 => 143.75,
+                _ => 150.0 + ((i % 5) as f32 - 2.0) * 0.5,
+            };
+            dec.push(Pos2::new(base_x + (i as f32) * 0.002, y), &mut out);
+        }
+        let expected_last = Pos2::new(base_x + 79.0 * 0.002, 143.75);
+        let last = dec.finish(&mut out);
+
+        assert_eq!(last, Some(expected_last));
+        assert!(
+            out.len() <= 4,
+            "80 intra-pixel ticks must compress to at most 4 M4 points, got {}",
+            out.len()
+        );
+        // Chronological order: first (~149.0) -> high spike (12.5) -> low spike (288.0) -> last (143.75)
+        let high_pos = out
+            .iter()
+            .position(|p| (p.y - 12.5).abs() < f32::EPSILON)
+            .expect("single-tick high spike must be preserved");
+        let low_pos = out
+            .iter()
+            .position(|p| (p.y - 288.0).abs() < f32::EPSILON)
+            .expect("single-tick low spike must be preserved");
+        assert!(
+            high_pos < low_pos,
+            "chronological spike ordering must be preserved"
+        );
+        assert_eq!(out.last().copied(), Some(expected_last));
     }
 }

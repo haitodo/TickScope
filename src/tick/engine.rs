@@ -1,7 +1,7 @@
 //! Tick Engine: N-broker watermark merge, ledger, and pipeline coordination.
 
 use crate::config::{AppConfig, TimezoneRule};
-use crate::core::models::{LeadLagMatch, PriceMode, RealtimeQuotePoint};
+use crate::core::models::{BrokerMids, LeadLagMatch, PriceMode, RealtimeQuotePoint};
 use crate::core::types::{
     BrokerId, ConnectionState, Diagnostic, DiagnosticSeverity, FreshnessState, HealthState,
     HeartbeatState, IntegrityState, MonoNs, NormalizationState, ObservedTick, PhaseState, Quote,
@@ -793,10 +793,12 @@ impl TickEngine {
         let mut sequence_gaps: Option<Vec<(u64, u64)>> = None;
         let ch = self.channels.get_mut(&broker_id).unwrap();
         let active_connection = ch.accepts_frame(&rf);
+        let mut observable_change = false;
 
         // 1. Process payload according to message type
         match &rf.frame.payload {
             FramePayload::TickBatch(ticks) => {
+                observable_change = true;
                 if ch.session_id != Some(rf.frame.header.session_id) {
                     ch.ledger.reset();
                 }
@@ -1060,9 +1062,9 @@ impl TickEngine {
                             if let Some((m_idx, true)) = merge_target {
                                 let p = &mut self.realtime_quote_history[m_idx];
                                 p.broker_mids.insert(broker_id, quote.mid);
-                                p.consensus_mid = compute_median_from_mids(&p.broker_mids);
+                                p.consensus_mid = compute_median_from_broker_mids(&p.broker_mids);
                             } else {
-                                let mut mids = HashMap::with_capacity(self.latest_quotes.len());
+                                let mut mids = BrokerMids::with_capacity(self.latest_quotes.len());
                                 mids.insert(broker_id, quote.mid);
                                 for (&bid, q) in &self.latest_quotes {
                                     if bid != broker_id
@@ -1082,7 +1084,7 @@ impl TickEngine {
                                     }
                                 }
 
-                                let consensus_mid = compute_median_from_mids(&mids);
+                                let consensus_mid = compute_median_from_broker_mids(&mids);
                                 let pt = RealtimeQuotePoint {
                                     mono_ns: tick_mono_ns,
                                     broker_mids: mids,
@@ -1132,10 +1134,23 @@ impl TickEngine {
             FramePayload::Heartbeat(hb) => {
                 if ch.session_id != Some(hb.session_id) {
                     ch.ledger.reset();
+                    observable_change = true;
                 }
                 ch.session_id = Some(hb.session_id);
                 if active_connection {
                     if let Some(h) = self.health_states.get_mut(&broker_id) {
+                        let refresh_threshold_ns = self
+                            .config
+                            .health
+                            .heartbeat_timeout_ms
+                            .saturating_mul(500_000);
+                        let needs_health_publish = h.heartbeat != HeartbeatState::Ok
+                            || h.last_heartbeat_rx_mono.is_none_or(|prev| {
+                                rf.rx_mono_ns.0.saturating_sub(prev.0) >= refresh_threshold_ns
+                            });
+                        if needs_health_publish {
+                            observable_change = true;
+                        }
                         h.last_heartbeat_rx_mono = Some(rf.rx_mono_ns);
                         h.heartbeat = HeartbeatState::Ok;
                     }
@@ -1180,17 +1195,22 @@ impl TickEngine {
                             ch.utc_verified = true;
                             self.candle_book.clear_broker(broker_id);
                             self.mid_candle_book.clear_broker(broker_id);
+                            observable_change = true;
                         }
                     }
                 }
             }
             FramePayload::Status(st) if active_connection => {
                 if let Some(h) = self.health_states.get_mut(&broker_id) {
-                    h.phase = if st.phase == PHASE_WARMING {
+                    let next_phase = if st.phase == PHASE_WARMING {
                         PhaseState::Warming
                     } else {
                         PhaseState::Live
                     };
+                    if h.phase != next_phase {
+                        h.phase = next_phase;
+                        observable_change = true;
+                    }
                 }
             }
             FramePayload::Status(_) | FramePayload::BatchAck(_) => {}
@@ -1200,7 +1220,9 @@ impl TickEngine {
             h.total_frames_received += 1;
         }
 
-        self.projection_revision += 1;
+        if observable_change {
+            self.projection_revision += 1;
+        }
 
         let frame_processing_elapsed = frame_process_start.map(|start| start.elapsed());
         if let Some(diagnostics) = &self.performance_diagnostics {
@@ -1220,27 +1242,22 @@ impl TickEngine {
     }
 }
 
-/// Helper function to calculate median mid price across active brokers
-#[must_use]
-pub fn compute_median_from_mids(mids: &HashMap<BrokerId, f64>) -> Option<f64> {
-    if mids.is_empty() {
-        return None;
-    }
+fn compute_median_from_iter(len_hint: usize, values: impl Iterator<Item = f64>) -> Option<f64> {
     // High-performance stack buffer for up to 16 brokers (zero heap allocation in hot path)
     let mut stack_vals = [0.0f64; 16];
     let mut count = 0;
     let mut heap_vals = None;
 
-    for &v in mids.values() {
+    for v in values {
         if v.is_finite() {
             if count < 16 {
                 stack_vals[count] = v;
                 count += 1;
             } else {
                 let vec = heap_vals.get_or_insert_with(|| {
-                    let mut v = Vec::with_capacity(mids.len());
-                    v.extend_from_slice(&stack_vals[..16]);
-                    v
+                    let mut vec = Vec::with_capacity(len_hint.max(17));
+                    vec.extend_from_slice(&stack_vals[..16]);
+                    vec
                 });
                 vec.push(v);
                 count += 1;
@@ -1267,6 +1284,24 @@ pub fn compute_median_from_mids(mids: &HashMap<BrokerId, f64>) -> Option<f64> {
     } else {
         Some((slice[n / 2 - 1] + slice[n / 2]) / 2.0)
     }
+}
+
+/// Helper function to calculate median mid price across active brokers (`HashMap` API).
+#[must_use]
+pub fn compute_median_from_mids(mids: &HashMap<BrokerId, f64>) -> Option<f64> {
+    if mids.is_empty() {
+        return None;
+    }
+    compute_median_from_iter(mids.len(), mids.values().copied())
+}
+
+/// Helper function to calculate median mid price across inline [`BrokerMids`].
+#[must_use]
+pub fn compute_median_from_broker_mids(mids: &BrokerMids) -> Option<f64> {
+    if mids.is_empty() {
+        return None;
+    }
+    compute_median_from_iter(mids.len(), mids.values().copied())
 }
 
 #[cfg(feature = "replay")]
@@ -1297,12 +1332,12 @@ impl TickEngine {
         let (earlier, recent_ticks) = warmup_ticks.split_at(split_idx);
 
         // Only the last quote per broker before the visible window is needed to seed it.
-        let mut current_mids = HashMap::with_capacity(self.channels.len());
+        let mut current_mids = BrokerMids::with_capacity(self.channels.len());
         for t in earlier.iter().rev() {
             if t.bid.is_finite() && t.ask.is_finite() && t.bid > 0.0 && t.ask >= t.bid {
-                current_mids
-                    .entry(t.broker_id)
-                    .or_insert((t.bid + t.ask) / 2.0);
+                if !current_mids.contains_key(&t.broker_id) {
+                    current_mids.insert(t.broker_id, (t.bid + t.ask) / 2.0);
+                }
                 if current_mids.len() == self.channels.len() {
                     break;
                 }
@@ -1320,7 +1355,7 @@ impl TickEngine {
                 let mono_ns =
                     MonoNs((eff_utc.max(0) as u64).saturating_mul(1_000_000)).max(last_mono_ns);
                 last_mono_ns = mono_ns;
-                let consensus_mid = compute_median_from_mids(&current_mids);
+                let consensus_mid = compute_median_from_broker_mids(&current_mids);
 
                 if let Some(back) = self.realtime_quote_history.back_mut() {
                     if back.mono_ns == mono_ns {
@@ -1341,7 +1376,7 @@ impl TickEngine {
         // Anchor latest quotes up to target_mono so chart lines extend right to the seek point.
         let target_mono = MonoNs((target_utc_ms.max(0) as u64).saturating_mul(1_000_000));
         if !current_mids.is_empty() && last_mono_ns < target_mono {
-            let consensus_mid = compute_median_from_mids(&current_mids);
+            let consensus_mid = compute_median_from_broker_mids(&current_mids);
             if self.realtime_quote_history.len() == max_ticks {
                 self.realtime_quote_history.pop_front();
             }

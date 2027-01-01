@@ -603,6 +603,15 @@ pub(crate) fn apply_initial_window_placement(
     }
 }
 
+/// Fast Win32 check for whether the native window is currently minimized (`IsIconic`).
+#[cfg(windows)]
+#[must_use]
+pub(crate) fn is_window_minimized_windows(hwnd: isize) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
+    unsafe { IsIconic(hwnd as HWND) != 0 }
+}
+
 /// Captures the current physical window position and maximized state directly from Win32.
 ///
 /// Returns `None` when the window is minimized (so saved coordinates are never overwritten by `-32000`),

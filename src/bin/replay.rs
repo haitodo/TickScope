@@ -165,10 +165,7 @@ fn main() -> eframe::Result<()> {
         .with_trade_store(coordinator.trade_store.clone())
         .with_is_replay(true);
 
-    let native_options = eframe::NativeOptions {
-        viewport: tick_scope::ui::dashboard_viewport(&ui_state, true),
-        ..Default::default()
-    };
+    let native_options = tick_scope::ui::dashboard_native_options(&ui_state, true);
 
     log::info!("TickScope Replay starting GUI...");
     let result = eframe::run_native(

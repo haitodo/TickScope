@@ -88,6 +88,13 @@ impl ReplayCoordinator {
         let exchange = Arc::new(SnapshotExchange::new_empty(run_id));
 
         let tick_wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let tick_wake_demand = tick_wake.clone();
+        exchange.register_demand_wake_signal(Arc::new(move || {
+            let (lock, cvar) = &*tick_wake_demand;
+            let mut pending = lock.lock();
+            *pending = true;
+            cvar.notify_one();
+        }));
         let trade_store = Arc::new(RwLock::new(crate::core::models::ReplayTradeStore::default()));
 
         // Start ReplayDriver
@@ -109,37 +116,93 @@ impl ReplayCoordinator {
         let tick_wake_pub = tick_wake.clone();
         let repaint_hz = config.display.repaint_hz.max(1);
         let timeframe_ms = config.display.timeframe_ms;
+        let builder = Arc::new(SnapshotBuilder::new(run_id));
+        {
+            let eng_imm = engine.clone();
+            let clk_imm = clock.clone();
+            let builder_imm = builder.clone();
+            exchange.register_immediate_snapshot_provider(Arc::new(move |demand| {
+                let (proj, now_utc, now_mono) = {
+                    let eng = eng_imm.lock();
+                    let sample = clk_imm.sample();
+                    let now_utc = UtcMs(sample.unix_ns.unwrap_or(0) / 1_000_000);
+                    let proj = eng.make_ui_projection(now_utc, sample.mono_ns, demand);
+                    (proj, now_utc, sample.mono_ns)
+                };
+                builder_imm.build_owned(proj, now_utc, now_mono, timeframe_ms)
+            }));
+        }
 
         let pub_handle = thread::spawn(move || {
-            let builder = SnapshotBuilder::new(run_id);
             let interval = Duration::from_micros(1_000_000 / u64::from(repaint_hz));
             let (lock, cvar) = &*tick_wake_pub;
+            let mut last_publish_end: Option<Instant> = None;
+            let mut last_demand = None;
 
             while run_pub.load(Ordering::SeqCst) {
-                let frame_start = Instant::now();
+                let demand = ex_pub.ui_demand();
+                if demand.window_minimized {
+                    let mut pending = lock.lock();
+                    *pending = false;
+                    if run_pub.load(Ordering::SeqCst) && ex_pub.ui_demand().window_minimized {
+                        cvar.wait_for(&mut pending, Duration::from_millis(250));
+                    }
+                    continue;
+                }
+
+                let demand_changed = last_demand != Some(demand);
+                if !demand_changed {
+                    if let Some(prev_end) = last_publish_end {
+                        let since_prev = prev_end.elapsed();
+                        if since_prev < interval {
+                            thread::sleep(interval.checked_sub(since_prev).unwrap());
+                            if !run_pub.load(Ordering::SeqCst) {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                {
+                    let mut pending = lock.lock();
+                    *pending = false;
+                }
+
+                let current_demand = ex_pub.ui_demand();
+                if current_demand.window_minimized {
+                    continue;
+                }
+
                 let (proj, now_utc, now_mono) = {
                     // A seek replaces the clock and the engine together under this lock.
                     let eng = eng_pub.lock();
                     let sample = clk_pub.sample();
                     let now_utc = UtcMs(sample.unix_ns.unwrap_or(0) / 1_000_000);
-                    let proj =
-                        eng.make_projection_at_with_analytics(now_utc, sample.mono_ns, false);
+                    let proj = eng.make_ui_projection(now_utc, sample.mono_ns, current_demand);
                     (proj, now_utc, sample.mono_ns)
                 };
 
                 let snap = builder.build_owned(proj, now_utc, now_mono, timeframe_ms);
                 ex_pub.publish(snap);
+                last_demand = Some(current_demand);
+                last_publish_end = Some(Instant::now());
 
-                let elapsed = frame_start.elapsed();
-                if elapsed < interval {
-                    thread::sleep(interval.checked_sub(elapsed).unwrap());
+                // While paused with no new seek / tick / UI view change, sleep at 0 FPS instead
+                // of forcing 10Hz full-screen GPU redraws on static frames.
+                loop {
+                    let mut pending = lock.lock();
+                    if *pending || !run_pub.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if ex_pub.ui_demand() != current_demand {
+                        break;
+                    }
+                    if clk_pub.is_playing() {
+                        cvar.wait_for(&mut pending, Duration::from_millis(200));
+                        break;
+                    }
+                    cvar.wait_for(&mut pending, Duration::from_millis(250));
                 }
-
-                let mut pending = lock.lock();
-                if !*pending && run_pub.load(Ordering::SeqCst) {
-                    cvar.wait_for(&mut pending, Duration::from_millis(100));
-                }
-                *pending = false;
             }
         });
 

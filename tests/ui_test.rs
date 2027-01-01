@@ -426,7 +426,7 @@ fn test_all_bottom_metrics_render_headless() {
         )]),
         realtime_quote_points: vec![RealtimeQuotePoint {
             mono_ns: MonoNs(0),
-            broker_mids: HashMap::from([(1, 150.01)]),
+            broker_mids: BrokerMids::from([(1, 150.01)]),
             consensus_mid: Some(150.01),
         }],
         ..Default::default()

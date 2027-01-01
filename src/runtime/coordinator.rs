@@ -2,7 +2,10 @@ use crate::config::{AppConfig, BrokerConfig};
 use crate::core::ports::{
     AppendResult, ClockPort, LogSinkPort, RawIngressSink, SnapshotExchangePort, SubmitResult,
 };
-use crate::core::types::{BrokerId, ClockReading, LogMetadata, LogRecord, MonoNs, RunId, UtcMs};
+use crate::core::types::{
+    BrokerId, ClockReading, ConnectionState, FreshnessState, LogMetadata, LogRecord, MonoNs, RunId,
+    UtcMs,
+};
 use crate::metrics::diagnostics::{DiagnosticStage, DiagnosticsHandle, DiagnosticsRuntime};
 use crate::protocol::IngressItem;
 
@@ -264,6 +267,13 @@ impl RuntimeCoordinator {
         let tick_wake = Arc::new((Mutex::new(false), Condvar::new()));
         let tick_wake_worker = tick_wake.clone();
         let tick_wake_pub = tick_wake.clone();
+        let tick_wake_demand = tick_wake.clone();
+        exchange.register_demand_wake_signal(Arc::new(move || {
+            let (lock, cvar) = &*tick_wake_demand;
+            let mut pending = lock.lock();
+            *pending = true;
+            cvar.notify_one();
+        }));
 
         let eng_clone = engine.clone();
         let run_clone = running.clone();
@@ -289,21 +299,73 @@ impl RuntimeCoordinator {
         let diagnostics_pub = diagnostics_handle.clone();
         let repaint_hz = config.display.repaint_hz.max(1);
         let timeframe_ms = config.display.timeframe_ms;
+        let stale_after_ns = config.health.stale_after_ms.saturating_mul(1_000_000);
+        let builder = Arc::new(SnapshotBuilder::new(run_id));
+        {
+            let eng_imm = engine.clone();
+            let clk_imm = clock.clone();
+            let builder_imm = builder.clone();
+            exchange.register_immediate_snapshot_provider(Arc::new(move |demand| {
+                let sample = clk_imm.sample();
+                let now_utc = UtcMs(sample.unix_ns.unwrap_or(0) / 1_000_000);
+                let proj = eng_imm
+                    .lock()
+                    .make_ui_projection(now_utc, sample.mono_ns, demand);
+                builder_imm.build_owned(proj, now_utc, sample.mono_ns, timeframe_ms)
+            }));
+        }
 
         let pub_handle = thread::spawn(move || {
-            let builder = SnapshotBuilder::new(run_id);
             let interval = Duration::from_micros(1_000_000 / u64::from(repaint_hz));
             let (lock, cvar) = &*tick_wake_pub;
+            let mut last_publish_end: Option<Instant> = None;
+            let mut last_demand = None;
 
             while run_pub.load(Ordering::SeqCst) {
-                let frame_start = Instant::now();
+                let demand = ex_pub.ui_demand();
+                if demand.window_minimized {
+                    let mut pending = lock.lock();
+                    *pending = false;
+                    if run_pub.load(Ordering::SeqCst) && ex_pub.ui_demand().window_minimized {
+                        cvar.wait_for(&mut pending, Duration::from_millis(250));
+                    }
+                    continue;
+                }
+
+                let demand_changed = last_demand != Some(demand);
+                // First tick after idle or an interactive UI view change publishes with 0ms delay.
+                // Continuous bursts coalesce to `repaint_hz` so VSync receives the freshest state.
+                if !demand_changed {
+                    if let Some(prev_end) = last_publish_end {
+                        let since_prev = prev_end.elapsed();
+                        if since_prev < interval {
+                            thread::sleep(interval.checked_sub(since_prev).unwrap());
+                            if !run_pub.load(Ordering::SeqCst) {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // Clear `pending` right before sampling the engine so any tick arriving during
+                // projection construction immediately sets `pending = true` for the next frame.
+                {
+                    let mut pending = lock.lock();
+                    *pending = false;
+                }
+
+                let current_demand = ex_pub.ui_demand();
+                if current_demand.window_minimized {
+                    continue;
+                }
+
                 let clk_sample = clk_pub.sample();
                 let now_utc = UtcMs(clk_sample.unix_ns.unwrap_or(0) / 1_000_000);
 
                 let projection_start = diagnostics_pub.as_ref().map(|_| Instant::now());
                 let proj = {
                     let eng = eng_pub.lock();
-                    eng.make_projection_at_with_analytics(now_utc, clk_sample.mono_ns, false)
+                    eng.make_ui_projection(now_utc, clk_sample.mono_ns, current_demand)
                 };
                 if let (Some(diagnostics), Some(start)) = (&diagnostics_pub, projection_start) {
                     diagnostics.record_duration(DiagnosticStage::ProjectionBuild, start.elapsed());
@@ -314,21 +376,36 @@ impl RuntimeCoordinator {
                 if let (Some(diagnostics), Some(start)) = (&diagnostics_pub, snapshot_start) {
                     diagnostics.record_duration(DiagnosticStage::SnapshotBuild, start.elapsed());
                 }
-                ex_pub.publish(snap);
 
-                // Rate-limit to repaint_hz: sleep for remaining frame budget if needed
-                let elapsed = frame_start.elapsed();
-                if elapsed < interval {
-                    thread::sleep(interval.checked_sub(elapsed).unwrap());
+                // Compute exact idle wakeup deadline: next clock second / :00 flash end, or
+                // earliest Live -> Stale freshness transition among connected brokers.
+                let ms_in_min = now_utc.0.rem_euclid(60_000) as u64;
+                let mut idle_wait_ms = if ms_in_min < 800 {
+                    (800 - ms_in_min).max(16)
+                } else {
+                    (1_000 - (ms_in_min % 1_000)).clamp(16, 1_000)
+                };
+                for b in &snap.broker_overviews {
+                    if b.health.connection == ConnectionState::Connected
+                        && b.health.data_freshness == FreshnessState::Live
+                    {
+                        if let Some(last_rx) = b.health.last_live_tick_rx_mono {
+                            let age_ns = clk_sample.mono_ns.0.saturating_sub(last_rx.0);
+                            let rem_ms = (stale_after_ns.saturating_sub(age_ns) / 1_000_000)
+                                .saturating_add(5);
+                            idle_wait_ms = idle_wait_ms.min(rem_ms.max(16));
+                        }
+                    }
                 }
 
-                // If no new tick arrived during the frame budget, wait for next tick or 200ms idle timeout.
-                // Clear pending under the same lock so the next iteration starts fresh without double-locking.
+                ex_pub.publish(snap);
+                last_demand = Some(current_demand);
+                last_publish_end = Some(Instant::now());
+
                 let mut pending = lock.lock();
                 if !*pending && run_pub.load(Ordering::SeqCst) {
-                    cvar.wait_for(&mut pending, Duration::from_millis(200));
+                    cvar.wait_for(&mut pending, Duration::from_millis(idle_wait_ms));
                 }
-                *pending = false;
             }
         });
         threads.push(pub_handle);

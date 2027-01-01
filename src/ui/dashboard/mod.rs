@@ -6,7 +6,7 @@ pub mod quick_settings;
 mod toolbar;
 
 use crate::core::models::{BrokerOverview, UiSnapshot};
-use crate::core::ports::{ClockPort, SnapshotExchangePort};
+use crate::core::ports::{ClockPort, SnapshotExchangePort, UiProjectionDemand};
 use crate::core::types::BrokerId;
 use crate::metrics::diagnostics::{DiagnosticStage, DiagnosticsHandle};
 use crate::ui::chart::{BottomMetric, ChartTheme, ChartXAxisMode, MarginEdgeLatchSide};
@@ -59,6 +59,79 @@ pub fn dashboard_viewport(state: &UiState, replay: bool) -> egui::ViewportBuilde
         viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnTop);
     }
     viewport
+}
+
+/// Builds low-latency, low-GPU-overhead `eframe::NativeOptions` tuned for high-DPI real-time FX charting.
+///
+/// - Preserves `SurfaceConfig::LOW_LATENCY` (`desired_maximum_frame_latency = 1`) for minimum tick-to-photon lag.
+/// - Disables per-pixel shader dithering noise and MSAA/depth attachments.
+/// - Defaults to `LowPower` adapter preference and prefers native DX12 (DXGI Flip Model) on Windows
+///   while honoring `WGPU_BACKEND` and `WGPU_POWER_PREF` environment overrides.
+#[must_use]
+pub fn dashboard_native_options(state: &UiState, replay: bool) -> eframe::NativeOptions {
+    use eframe::egui_wgpu::{SurfaceConfig, WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+    use eframe::wgpu;
+
+    let power_pref = wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::LowPower);
+    let mut create_new = WgpuSetupCreateNew::without_display_handle();
+    create_new.power_preference = power_pref;
+    create_new.native_adapter_selector = Some(Arc::new(move |adapters, surface| {
+        let prefer_integrated = !matches!(power_pref, wgpu::PowerPreference::HighPerformance);
+        let device_rank = |dt: wgpu::DeviceType| -> u8 {
+            match (dt, prefer_integrated) {
+                (wgpu::DeviceType::IntegratedGpu, true)
+                | (wgpu::DeviceType::DiscreteGpu, false) => 0,
+                (wgpu::DeviceType::DiscreteGpu, true)
+                | (wgpu::DeviceType::IntegratedGpu, false) => 1,
+                (wgpu::DeviceType::Other, _) => 2,
+                (wgpu::DeviceType::VirtualGpu, _) => 3,
+                (wgpu::DeviceType::Cpu, _) => 4,
+            }
+        };
+        let backend_rank = |backend: wgpu::Backend| -> u8 {
+            if cfg!(windows) {
+                match backend {
+                    wgpu::Backend::Dx12 => 0,
+                    wgpu::Backend::Vulkan => 1,
+                    wgpu::Backend::Gl => 2,
+                    _ => 3,
+                }
+            } else {
+                match backend {
+                    wgpu::Backend::Metal | wgpu::Backend::Vulkan => 0,
+                    wgpu::Backend::Dx12 => 1,
+                    wgpu::Backend::Gl => 2,
+                    _ => 3,
+                }
+            }
+        };
+
+        adapters
+            .iter()
+            .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
+            .min_by_key(|a| {
+                let info = a.get_info();
+                (device_rank(info.device_type), backend_rank(info.backend))
+            })
+            .cloned()
+            .ok_or_else(|| "No compatible wgpu adapter found for TickScope surface".to_string())
+    }));
+
+    let wgpu_options = WgpuConfiguration {
+        surface: SurfaceConfig::LOW_LATENCY,
+        wgpu_setup: WgpuSetup::CreateNew(create_new),
+        ..WgpuConfiguration::default()
+    };
+
+    eframe::NativeOptions {
+        viewport: dashboard_viewport(state, replay),
+        multisampling: 0,
+        depth_buffer: 0,
+        stencil_buffer: 0,
+        dithering: false,
+        wgpu_options,
+        ..Default::default()
+    }
 }
 
 pub struct DashboardApp {
@@ -132,6 +205,8 @@ pub struct DashboardApp {
     pub(crate) is_replay: bool,
     pub(crate) cached_monitors: Vec<crate::ui::dpi::MonitorDescriptor>,
     pub(crate) last_monitor_refresh: Option<Instant>,
+    pub(crate) window_minimized: bool,
+    last_ui_demand: Option<UiProjectionDemand>,
 }
 
 impl DashboardApp {
@@ -210,6 +285,8 @@ impl DashboardApp {
             is_replay: false,
             cached_monitors: Vec::new(),
             last_monitor_refresh: None,
+            window_minimized: false,
+            last_ui_demand: None,
         }
     }
 
@@ -938,8 +1015,55 @@ impl DashboardApp {
         self.set_top_x_axis_mode(mode);
     }
 
+    #[must_use]
+    pub(crate) fn current_projection_demand(&self) -> UiProjectionDemand {
+        let candle_request = if self.show_candle_context {
+            Some((
+                self.selected_timeframe_ms,
+                self.candle_price_mode.price_mode(),
+            ))
+        } else {
+            None
+        };
+        let needs_quote_path =
+            !self.show_candle_context || self.bottom_metric == BottomMetric::QuotePath;
+        let tick_candle_broker = if self.bottom_metric == BottomMetric::TickCandle {
+            Some(self.selected_broker_a)
+        } else {
+            None
+        };
+        UiProjectionDemand {
+            all_views: false,
+            candle_request,
+            needs_quote_path,
+            tick_candle_broker,
+            window_minimized: self.window_minimized,
+        }
+    }
+
+    pub(crate) fn sync_projection_demand(&mut self) {
+        let demand = self.current_projection_demand();
+        if self.last_ui_demand != Some(demand) {
+            self.last_ui_demand = Some(demand);
+            self.exchange.update_ui_demand(demand);
+        }
+    }
+
+    /// Synchronously materializes a fresh snapshot on the exact frame the user switches
+    /// chart tabs, timeframe, price mode, or Tick Candle source broker so zero 1-frame
+    /// "waiting for data" flash can occur.
+    pub(crate) fn refresh_snapshot_if_demand_changed(&mut self) -> Option<Arc<UiSnapshot>> {
+        let demand = self.current_projection_demand();
+        if self.last_ui_demand != Some(demand) {
+            self.last_ui_demand = Some(demand);
+            return self.exchange.request_immediate_snapshot(demand);
+        }
+        None
+    }
+
     pub fn render_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        self.sync_projection_demand();
         let ui_render_start = self.diagnostics.as_ref().map(|_| Instant::now());
         let prev_candle = self.show_candle_context;
         let prev_timeframe = self.selected_timeframe_ms;
@@ -1106,15 +1230,24 @@ impl DashboardApp {
 
         // 7. Track window geometry and auto-persist state
         self.track_window_geometry(&ctx);
+        // Propagate any view/timeframe/pair change made during this frame immediately
+        // so the background publisher wakes with 0ms delay if a new series is needed.
+        self.sync_projection_demand();
 
         if let (Some(diagnostics), Some(start)) = (&self.diagnostics, ui_render_start) {
             diagnostics.record_duration(DiagnosticStage::UiRenderWork, start.elapsed());
         }
 
-        // When a new snapshot is published, the exchange triggers request_repaint()
-        // immediately. For fallback (clock ticks, data freshness transitions),
-        // request repaint after an idle timeout.
-        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        // The snapshot publisher schedules repaints immediately on incoming ticks and at exact
+        // clock second / freshness boundaries while idle. Only schedule an extra UI timer when
+        // a transient UI cooldown needs to expire cleanly.
+        if let Some(until) = self.mt5_launch_cooldown_until {
+            if let Some(remaining) = until.checked_duration_since(Instant::now()) {
+                ctx.request_repaint_after(remaining + Duration::from_millis(15));
+            } else {
+                self.mt5_launch_cooldown_until = None;
+            }
+        }
     }
 
     fn handle_hotkeys(&mut self, ctx: &egui::Context, snapshot: &UiSnapshot) {
@@ -1264,7 +1397,30 @@ impl Drop for DashboardApp {
 }
 
 impl eframe::App for DashboardApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        let minimized = self
+            .window_hwnd
+            .is_some_and(crate::ui::dpi::is_window_minimized_windows)
+            || ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        #[cfg(not(windows))]
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+
+        if self.window_minimized != minimized {
+            self.window_minimized = minimized;
+            self.sync_projection_demand();
+        }
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        style::CANVAS.to_normalized_gamma_f32()
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.window_minimized {
+            self.window_minimized = false;
+            self.sync_projection_demand();
+        }
         #[cfg(windows)]
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 

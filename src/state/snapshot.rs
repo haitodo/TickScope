@@ -1,7 +1,7 @@
 //! `UiSnapshot` builder and atomic `ArcSwap` exchange.
 
 use crate::core::models::{EngineProjection, UiSnapshot, SCHEMA_REVISION};
-use crate::core::ports::SnapshotExchangePort;
+use crate::core::ports::{SnapshotExchangePort, UiProjectionDemand};
 use crate::core::types::{MonoNs, RunId, UtcMs};
 use arc_swap::ArcSwap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,9 +68,15 @@ impl SnapshotBuilder {
     }
 }
 
+type RepaintSignal = Arc<dyn Fn() + Send + Sync>;
+type ImmediateSnapshotProvider = Arc<dyn Fn(UiProjectionDemand) -> Arc<UiSnapshot> + Send + Sync>;
+
 pub struct SnapshotExchange {
     current: ArcSwap<UiSnapshot>,
-    repaint_signal: parking_lot::RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
+    repaint_signal: parking_lot::RwLock<Option<RepaintSignal>>,
+    ui_demand: parking_lot::RwLock<UiProjectionDemand>,
+    demand_wake_signal: parking_lot::RwLock<Option<RepaintSignal>>,
+    immediate_provider: parking_lot::RwLock<Option<ImmediateSnapshotProvider>>,
 }
 
 impl SnapshotExchange {
@@ -79,6 +85,9 @@ impl SnapshotExchange {
         Self {
             current: ArcSwap::from(initial),
             repaint_signal: parking_lot::RwLock::new(None),
+            ui_demand: parking_lot::RwLock::new(UiProjectionDemand::all()),
+            demand_wake_signal: parking_lot::RwLock::new(None),
+            immediate_provider: parking_lot::RwLock::new(None),
         }
     }
 
@@ -107,5 +116,51 @@ impl SnapshotExchangePort for SnapshotExchange {
 
     fn register_repaint_signal(&self, signal: Arc<dyn Fn() + Send + Sync>) {
         *self.repaint_signal.write() = Some(signal);
+    }
+
+    fn update_ui_demand(&self, demand: UiProjectionDemand) {
+        let changed = {
+            let mut guard = self.ui_demand.write();
+            if *guard == demand {
+                false
+            } else {
+                *guard = demand;
+                true
+            }
+        };
+        if changed && !demand.window_minimized {
+            let guard = self.demand_wake_signal.read();
+            if let Some(wake) = guard.as_ref() {
+                wake();
+            }
+        }
+    }
+
+    fn ui_demand(&self) -> UiProjectionDemand {
+        *self.ui_demand.read()
+    }
+
+    fn register_demand_wake_signal(&self, signal: Arc<dyn Fn() + Send + Sync>) {
+        *self.demand_wake_signal.write() = Some(signal);
+    }
+
+    fn register_immediate_snapshot_provider(
+        &self,
+        provider: Arc<dyn Fn(UiProjectionDemand) -> Arc<UiSnapshot> + Send + Sync>,
+    ) {
+        *self.immediate_provider.write() = Some(provider);
+    }
+
+    fn request_immediate_snapshot(&self, demand: UiProjectionDemand) -> Option<Arc<UiSnapshot>> {
+        {
+            *self.ui_demand.write() = demand;
+        }
+        if demand.window_minimized {
+            return None;
+        }
+        let provider = self.immediate_provider.read().clone()?;
+        let snap = provider(demand);
+        self.current.store(Arc::clone(&snap));
+        Some(snap)
     }
 }

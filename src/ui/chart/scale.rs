@@ -1,7 +1,7 @@
 use crate::core::models::{BrokerOverview, PriceMode};
 use crate::core::types::{BrokerId, ConnectionState, FreshnessState, MonoNs};
 use crate::ui::settings::CandleFollowCriteria;
-use egui::{Color32, Pos2, Stroke};
+use egui::{Color32, Pos2};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
@@ -294,7 +294,13 @@ pub fn resolve_candle_follow_scale(
     }
 }
 
-pub fn draw_clip_marker(painter: &egui::Painter, cx: f32, cy: f32, is_top: bool, color: Color32) {
+pub fn append_clip_marker_to_mesh(
+    mesh: &mut egui::Mesh,
+    cx: f32,
+    cy: f32,
+    is_top: bool,
+    color: Color32,
+) {
     let half_w = 3.0_f32;
     let (p1, p2, p3) = if is_top {
         (
@@ -309,11 +315,20 @@ pub fn draw_clip_marker(painter: &egui::Painter, cx: f32, cy: f32, is_top: bool,
             Pos2::new(cx + half_w, cy - 3.0),
         )
     };
-    painter.add(egui::Shape::convex_polygon(
-        vec![p1, p2, p3],
-        color,
-        Stroke::NONE,
-    ));
+    let base = mesh.vertices.len() as u32;
+    let uv = egui::epaint::WHITE_UV;
+    mesh.vertices.extend_from_slice(&[
+        egui::epaint::Vertex { pos: p1, uv, color },
+        egui::epaint::Vertex { pos: p2, uv, color },
+        egui::epaint::Vertex { pos: p3, uv, color },
+    ]);
+    mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
+}
+
+pub fn draw_clip_marker(painter: &egui::Painter, cx: f32, cy: f32, is_top: bool, color: Color32) {
+    let mut mesh = egui::Mesh::default();
+    append_clip_marker_to_mesh(&mut mesh, cx, cy, is_top, color);
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 #[cfg(test)]

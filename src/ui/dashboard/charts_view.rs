@@ -67,18 +67,69 @@ fn split_charts(ui: &mut Ui, app: &mut DashboardApp) -> (Rect, Rect) {
 fn chart_pane(ui: &mut Ui, id: &str, pane: Rect, controls: impl FnOnce(&mut Ui)) -> Rect {
     let mut bar = pane;
     bar.set_height(TOOLBAR_HEIGHT);
-    ui.painter().rect(
-        pane,
-        8.0,
-        style::SURFACE,
-        egui::Stroke::new(1.0, style::DIVIDER),
-        egui::StrokeKind::Inside,
-    );
     let plot = Rect::from_min_max(
         bar.left_bottom() + vec2(4.0, 0.0),
         pane.max - vec2(4.0, 4.0),
     );
-    ui.painter().rect_stroke(
+    // Paint only the surrounding toolbar and 4pt border strips instead of filling the entire
+    // pane behind `plot` (which immediately paints its own opaque chart background). This
+    // eliminates a full-screen alpha-blended overdraw pass on 4K/high-DPI displays.
+    let inner_top = (bar.bottom() + 4.0).min(pane.bottom());
+    let inner_bottom = (plot.bottom() - 4.0).max(inner_top);
+    let painter = ui.painter();
+    painter.rect_filled(
+        Rect::from_min_max(pane.min, egui::pos2(pane.right(), inner_top)),
+        egui::CornerRadius {
+            nw: 8,
+            ne: 8,
+            sw: 0,
+            se: 0,
+        },
+        style::SURFACE,
+    );
+    if inner_bottom < pane.bottom() {
+        painter.rect_filled(
+            Rect::from_min_max(egui::pos2(pane.left(), inner_bottom), pane.max),
+            egui::CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 8,
+                se: 8,
+            },
+            style::SURFACE,
+        );
+    }
+    if inner_bottom > inner_top {
+        let left_w = (plot.left() + 4.0).min(pane.right());
+        if left_w > pane.left() {
+            painter.rect_filled(
+                Rect::from_min_max(
+                    egui::pos2(pane.left(), inner_top),
+                    egui::pos2(left_w, inner_bottom),
+                ),
+                0.0,
+                style::SURFACE,
+            );
+        }
+        let right_x = (plot.right() - 4.0).max(pane.left());
+        if pane.right() > right_x {
+            painter.rect_filled(
+                Rect::from_min_max(
+                    egui::pos2(right_x, inner_top),
+                    egui::pos2(pane.right(), inner_bottom),
+                ),
+                0.0,
+                style::SURFACE,
+            );
+        }
+    }
+    painter.rect_stroke(
+        pane,
+        8.0,
+        egui::Stroke::new(1.0, style::DIVIDER),
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_stroke(
         plot,
         6.0,
         egui::Stroke::new(1.0, style::DIVIDER),
@@ -99,11 +150,17 @@ fn chart_pane(ui: &mut Ui, id: &str, pane: Rect, controls: impl FnOnce(&mut Ui))
 
 pub fn render_charts_view(app: &mut DashboardApp, ui: &mut Ui, snapshot: &UiSnapshot) {
     egui::CentralPanel::default()
-        .frame(egui::Frame::new().fill(style::CANVAS).inner_margin(3))
+        .frame(
+            egui::Frame::new()
+                .fill(egui::Color32::TRANSPARENT)
+                .inner_margin(3),
+        )
         .show(ui, |ui| {
             let (upper, lower) = split_charts(ui, app);
             let candle_rect = chart_pane(ui, "upper", upper, |ui| toolbar::top(app, ui, snapshot));
             let bottom_rect = chart_pane(ui, "lower", lower, |ui| toolbar::bottom(app, ui));
+            let refreshed = app.refresh_snapshot_if_demand_changed();
+            let snapshot: &UiSnapshot = refreshed.as_deref().unwrap_or(snapshot);
             let visible_broker_ids = app.visible_broker_ids(&snapshot.broker_overviews);
             let painter = ui.painter_at(candle_rect);
 
